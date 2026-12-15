@@ -166,6 +166,7 @@ static const char* kEnvNames[ENV_COUNT] = {"Passthrough", "Studio", "Space", "Da
 
 constexpr int kToolbarW = 2400, kToolbarH = 200;
 constexpr float kBarW = 0.32f, kBarH = 0.022f, kBarGap = 0.035f;
+constexpr float kMaxScreenW = 80.0f, kMinScreenDist = 0.4f;
 
 class App : public NetClient::Handler {
 public:
@@ -264,12 +265,12 @@ public:
     std::atomic<bool> optionsSendPending{false};  // report them to the server (render thread sends)
     std::string pendingOptions;       // received from the server (guarded by streamM)
     bool pendingOptionsValid = false;
-    float deskW = 0.75f;
+    float& deskW = opt[OPT_DESK_WIDTH];
     float& deskD = opt[OPT_DESK_DEPTH];
     // two-hand placement: both palms flat on the desk, held still (OPT_DESK_HOLD), confirm the window
     bool deskPrevOn = false;  // state to restore when the placement is cancelled
     Pose deskPrevPose;
-    float deskPrevW = 0.75f;
+    float deskPrevOpt[OPT_COUNT];
     int64_t deskPlaceStartUs = 0, deskStillSinceUs = 0, deskConfirmedUs = 0;
     bool deskHandsValid = false;  // both hands currently give a usable desk pose
     Vec3 deskAnchor[2];           // palm positions when the hands stopped moving
@@ -287,6 +288,25 @@ public:
     int grabTarget = -2;  // -2 none, -1 home/panel, >=0 screen
     int grabHand = -1;
     Pose grabOffset;
+    Pose lastHead;            // head pose of the current frame (UI placement)
+    float grabAngW = 1;       // screen width / distance at grab time (keeps the apparent size)
+    float grabPrevReach = 0;  // horizontal hand distance from the head, last frame
+    bool grabReachValid = false;
+    float grabLnVel = 0;      // d ln(distance) / dt while grabbed (momentum on release)
+    int flingTarget = -2;     // screen gliding after a release (-1 = panel, -2 = none)
+    float flingVel = 0;
+    // The grabbed point stays where it was pinched: on the pointer at grabDist (ray grab) or at the
+    // pinching fingers (direct grab). The screen center keeps its offset from that point.
+    bool grabDirect = false;
+    float grabDist = 1;
+    Vec3 grabLocalOff;        // screen center - grab point, in the frame facing the head
+    float grabW0 = 1;         // width when the grab started (the offset scales with the width)
+    Vec3 grabSmooth;          // low-passed grab point (tracked hands shake)
+    bool grabSmoothValid = false;
+    // near-field hand interaction
+    bool nearPinch[2] = {false, false};
+    bool pokeArmed[2][2] = {};  // [hand][toolbar, options panel]: fingertip in front, ready to press
+    int pokeHover = -1;         // toolbar button under a fingertip
     int activeHand = 1;
     Hit hit;
     int hoverButton = -1;
@@ -500,8 +520,8 @@ public:
             }
             else std::getline(f, key);
         }
-        homeWidth = std::min(8.0f, std::max(0.6f, homeWidth));
-        screenDistance = std::min(8.0f, std::max(0.6f, screenDistance));
+        homeWidth = std::min(kMaxScreenW, std::max(0.3f, homeWidth));
+        screenDistance = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(0.4f, screenDistance));
         for (auto& s : screens) s.widthM = homeWidth;
     }
 
@@ -822,7 +842,7 @@ public:
         gci.layer = deskLayer;
         gci.mesh = deskMesh;
         gci.baseSpace = deskSpace();
-        gci.pose = deskPose;
+        gci.pose = deskEffective();
         gci.scale = {deskW, 1, deskD};
         if (XR_FAILED(xrCreateGeometryInstanceFB_(session, &gci, &deskGeometry))) deskGeometry = XR_NULL_HANDLE;
         LOGI("passthrough: recon=%d desk=%d", reconLayer != XR_NULL_HANDLE, deskGeometry != XR_NULL_HANDLE);
@@ -887,6 +907,20 @@ public:
     }
 
     XrSpace deskSpace() const { return stageSpace ? stageSpace : appSpace; }
+
+    // The desk window as shown: the placed pose plus the adjustments from the options
+    // (in the window's frame: +X right, +Y up, +Z towards the user).
+    Pose deskEffective() const {
+        const float deg = 3.14159265f / 180.0f;
+        Quat q = quatAxisAngle(Vec3(0, 1, 0), -opt[OPT_DESK_YAW] * deg) * quatAxisAngle(Vec3(1, 0, 0), opt[OPT_DESK_TILT] * deg);
+        return deskPose * Pose(normalizeQ(q), Vec3(opt[OPT_DESK_SHIFT_X], opt[OPT_DESK_HEIGHT], -opt[OPT_DESK_SHIFT_Z]));
+    }
+    // A new placement starts from the measured pose: adjustments of the old one no longer apply.
+    void clearDeskAdjustments() {
+        for (int i : {OPT_DESK_HEIGHT, OPT_DESK_SHIFT_X, OPT_DESK_SHIFT_Z, OPT_DESK_YAW, OPT_DESK_TILT}) opt[i] = 0;
+        optionsSendPending = true;
+        settingsDirty = true;
+    }
 
     // Starts/pauses passthrough and its two layers according to the environment and the desk window.
     void updatePassthroughState() {
@@ -1081,13 +1115,34 @@ public:
         float sw = a >= 0 ? screens[a].widthM : homeWidth;
         w = std::min(1.7f, std::max(1.1f, sw * 0.75f));
         h = w * kToolbarH / kToolbarW;
-        pose = Pose(base.q, transformPoint(base, Vec3(0, -(sh * 0.5f + kBarGap * 2 + h * 0.5f), 0)));
+        pose = Pose(base.q, transformPoint(base, Vec3(0, -(sh * 0.5f + kBarGap * 2 * barScale(a) + h * 0.5f), 0)));
+        // under a far screen it stays within reach (like the Quest's own bar)
+        float k = bringNear(pose, 2.4f);
+        if (k < 1.0f) {
+            w = std::max(1.0f, w * k);
+            h = w * kToolbarH / kToolbarW;
+        }
         return placed;
+    }
+    // Handle bars grow with the distance so a far (giant) screen can still be grabbed.
+    float barScale(int i) const {
+        const Pose& base = i >= 0 ? screens[i].pose : homePose;
+        return std::max(1.0f, length(base.p - lastHead.p) / 2.2f);
     }
     Pose barPose(int i) {
         const Pose& base = i >= 0 ? screens[i].pose : homePose;
         float sh = i >= 0 ? screens[i].heightM() : panelHeightM();
-        return Pose(base.q, transformPoint(base, Vec3(0, -(sh * 0.5f + kBarGap), 0)));
+        return Pose(base.q, transformPoint(base, Vec3(0, -(sh * 0.5f + kBarGap * barScale(i)), 0)));
+    }
+    // Brings a UI element that would be farther than maxDist back towards the head, facing it.
+    // Returns the factor its size must be multiplied by (1 when it was close enough).
+    float bringNear(Pose& pose, float maxDist) const {
+        Vec3 rel = pose.p - lastHead.p;
+        float d = length(rel);
+        if (d <= maxDist || d < 1e-3f) return 1.0f;
+        pose.p = lastHead.p + rel * (maxDist / d);
+        pose.q = lookRotation(lastHead.p - pose.p);
+        return maxDist / d;
     }
 
     // ============================================================== hit testing
@@ -1132,13 +1187,13 @@ public:
             Screen& s = screens[i];
             if (!ready || !s.active || !s.hasContent) continue;
             if (hitScreen(s, o, d, u, v, t) && t < best.t) best = {HIT_SCREEN, i, u, v, t, o + d * t};
-            if (hitRect(barPose(i), kBarW, kBarH * 2.5f, o, d, u, v, t) && t < best.t)
+            if (hitRect(barPose(i), kBarW * barScale(i), kBarH * 2.5f * barScale(i), o, d, u, v, t) && t < best.t)
                 best = {HIT_BAR, i, u, v, t, o + d * t};
         }
         if (!ready && placed) {
             if (hitRect(homePose, homeWidth, panelHeightM(), o, d, u, v, t) && t < best.t)
                 best = {HIT_SCREEN, -1, u, v, t, o + d * t};
-            if (hitRect(barPose(-1), kBarW, kBarH * 2.5f, o, d, u, v, t) && t < best.t)
+            if (hitRect(barPose(-1), kBarW * barScale(-1), kBarH * 2.5f * barScale(-1), o, d, u, v, t) && t < best.t)
                 best = {HIT_BAR, -1, u, v, t, o + d * t};
         }
         Pose tp;
@@ -1228,13 +1283,15 @@ public:
                     deskPlacing = false;
                     deskOn = deskPrevOn;
                     deskPose = deskPrevPose;
-                    deskW = deskPrevW;
+                    memcpy(opt, deskPrevOpt, sizeof(opt));
+                    optionsSendPending = true;
                 } else if (deskOn) {
                     deskOn = false;
                 } else {
                     deskPrevOn = deskOn;
                     deskPrevPose = deskPose;
-                    deskPrevW = deskW;
+                    memcpy(deskPrevOpt, opt, sizeof(opt));
+                    clearDeskAdjustments();
                     deskOn = true;
                     deskPlacing = true;
                     deskPlaceStartUs = monoUs();
@@ -1317,7 +1374,7 @@ public:
         x = normalize(x - y * dot(x, y));
         Vec3 z = cross(x, y);  // towards the user
         y = cross(z, x);
-        deskW = std::min(1.5f, std::max(0.3f, length(R - L) + opt[OPT_DESK_MARGIN]));  // palms + margin
+        deskW = clampOption(OPT_DESK_WIDTH, length(R - L) + opt[OPT_DESK_MARGIN]);  // palms + margin
         // the palms hover a little over the keys; the keyboard sits a little towards the fingertips
         deskInApp = Pose(basisRotation(x, y, z), (L + R) * 0.5f - y * opt[OPT_DESK_LIFT] - z * opt[OPT_DESK_FORWARD]);
 
@@ -1327,6 +1384,7 @@ public:
             deskConfirmedUs = now;
             deskProgress = 0;
             deskHandsValid = false;
+            optionsSendPending = true;  // the width is an option
             settingsDirty = true;
             toolbarDirty = true;
             LOGI("desk placed by hands: %.2f m wide", deskW);
@@ -1372,6 +1430,7 @@ public:
     }
 
     void updateInput(XrTime time, const Pose& head, float dt) {
+        lastHead = head;
         readHands(time);
         if (sessionState != XR_SESSION_STATE_FOCUSED) {
             // Keyboard or system UI has focus: release anything held.
@@ -1461,7 +1520,7 @@ public:
                 stageOk = true;
             }
         }
-        Pose deskInApp = stageOk ? stageInApp * deskPose : deskPose;
+        Pose deskInApp = stageOk ? stageInApp * deskEffective() : deskEffective();
         // Placement uses both hands, unless a controller is the active pointer (then: pointer + click).
         bool controllerActive = hands[activeHand].aimValid && !hands[activeHand].isHand;
         bool handPlacing = deskPlacing && !controllerActive;
@@ -1469,6 +1528,7 @@ public:
         if (handPlacing && placeDeskWithHands(head, now, deskInApp) && (stageOk || !stageSpace))
             deskPose = stageOk ? inverse(stageInApp) * deskInApp : deskInApp;
         updateHandsOnKeys(deskInApp, now);
+        updateNearField();
 
         // ---- controller shortcuts (hands use the toolbar)
         for (int h = 0; h < 2; ++h) {
@@ -1505,7 +1565,7 @@ public:
             Vec3 d = rotate(ah.aim.q, Vec3(0, 0, -1));
             hit = pick(o, d);
         }
-        int newHover = hit.kind == HIT_TOOLBAR ? std::min(TB_COUNT - 1, (int)(hit.u * TB_COUNT)) : -1;
+        int newHover = hit.kind == HIT_TOOLBAR ? std::min(TB_COUNT - 1, (int)(hit.u * TB_COUNT)) : pokeHover;
         if (newHover != hoverButton) {
             hoverButton = newHover;
             toolbarDirty = true;
@@ -1529,12 +1589,12 @@ public:
             }
             deskPose = appDesk;
             if (!ah.isHand) {
-                deskW = std::min(1.5f, std::max(0.3f, deskW + (fabsf(ah.stick.x) > 0.2f ? ah.stick.x * dt * 0.5f : 0)));
-                deskD = std::min(1.0f, std::max(0.2f, deskD + (fabsf(ah.stick.y) > 0.2f ? ah.stick.y * dt * 0.4f : 0)));
+                deskW = std::min(1.6f, std::max(0.2f, deskW + (fabsf(ah.stick.x) > 0.2f ? ah.stick.x * dt * 0.5f : 0)));
+                deskD = std::min(1.0f, std::max(0.1f, deskD + (fabsf(ah.stick.y) > 0.2f ? ah.stick.y * dt * 0.4f : 0)));
             }
             if (trigDown && hit.kind != HIT_TOOLBAR) {
                 deskPlacing = false;
-                optionsSendPending = true;  // the depth is an option
+                optionsSendPending = true;  // width and depth are options
                 settingsDirty = true;
                 toolbarDirty = true;
                 haptic(activeHand, 0.4f, 15000000);
@@ -1555,35 +1615,73 @@ public:
             hd.squeezeHeld = sq;
         }
         if (trigDown && hit.kind == HIT_BAR && grabHand < 0) {
-            startGrab(activeHand, hit.index);
+            startGrab(activeHand, hit.index, hit.t);
             trigDown = false;
         }
         if (grabHand == activeHand && hands[grabHand].squeeze < 0.35f && trigUp) endGrab();
-        if (grabHand >= 0 && hands[grabHand].aimValid) {
+        if (grabHand >= 0 && (grabDirect ? handTracked[grabHand] : hands[grabHand].aimValid)) {
             HandInput& hd = hands[grabHand];
             Pose& tp = grabTarget >= 0 ? screens[grabTarget].pose : homePose;
             float& tw = grabTarget >= 0 ? screens[grabTarget].widthM : homeWidth;
             float dy = fabsf(hd.stick.y) > 0.2f ? hd.stick.y : 0;
             float dx = fabsf(hd.stick.x) > 0.2f ? hd.stick.x : 0;
-            float dist = length(grabOffset.p);
-            float nd = std::min(8.0f, std::max(0.4f, dist * (1.0f + dy * dt * 1.5f)));
-            if (dist > 1e-3f) grabOffset.p = grabOffset.p * (nd / dist);
-            tw = std::min(10.0f, std::max(0.5f, tw * (1.0f + dx * dt * 1.2f)));
-            Pose target = hd.aim * grabOffset;
-            tp.p = target.p;
+            Vec3 gp;
+            if (grabDirect) {
+                gp = pinchPoint(grabHand);  // follows the fingers 1:1
+            } else {
+                // Distance along the pointer changes multiplicatively: thumbstick, or pushing the hand
+                // away from / pulling it towards the body (faster gestures push further).
+                float lnStep = dy * dt * 1.5f;
+                Vec3 rel = hd.aim.p - head.p;
+                float reach = length(Vec3(rel.x, 0, rel.z));
+                if (grabReachValid && dt > 0) {
+                    float dr = reach - grabPrevReach;
+                    float speed = fabsf(dr) / dt;
+                    lnStep += dr * opt[OPT_SCREEN_PUSH] * (1.0f + opt[OPT_SCREEN_BOOST] * speed);
+                }
+                grabPrevReach = reach;
+                grabReachValid = true;
+                float nd = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(kMinScreenDist, grabDist * expf(lnStep)));
+                if (dt > 0) grabLnVel += (logf(nd / grabDist) / dt - grabLnVel) * 0.35f;
+                grabDist = nd;
+                gp = hd.aim.p + rotate(hd.aim.q, Vec3(0, 0, -1)) * grabDist;
+            }
+            if (hd.isHand || grabDirect) {
+                grabSmooth = grabSmoothValid ? grabSmooth + (gp - grabSmooth) * 0.45f : gp;
+                grabSmoothValid = true;
+                gp = grabSmooth;
+            }
+            Quat q = lookRotation(head.p - gp);
+            if (!grabDirect) {
+                grabAngW *= 1.0f + dx * dt * 1.2f;  // thumbstick left/right: size
+                Vec3 c = gp + rotate(q, grabLocalOff * (tw / grabW0));
+                float r = length(c - head.p);
+                if (opt[OPT_SCREEN_KEEP_SIZE] >= 0.5f) tw = grabAngW * r;
+                else tw *= 1.0f + dx * dt * 1.2f;
+                tw = std::min(kMaxScreenW, std::max(0.3f, tw));
+            }
+            tp.p = gp + rotate(q, grabLocalOff * (tw / grabW0));
             tp.q = lookRotation(head.p - tp.p);
             float r = length(tp.p - head.p);
-            if (grabTarget >= 0) {
-                screens[grabTarget].radius = r;
-                if (grabTarget == anchorScreen()) {
-                    homePose = tp;
-                    homeWidth = tw;
-                    screenDistance = r;
-                }
-            } else {
-                screenDistance = r;
+            grabAngW = tw / std::max(r, 0.1f);
+            screenMoved(grabTarget, tp, tw, r);
+        } else if (grabHand < 0 && flingTarget != -2) {
+            // momentum: the screen keeps gliding away/closer after a quick release, slowing down
+            Pose& tp = flingTarget >= 0 ? screens[flingTarget].pose : homePose;
+            float& tw = flingTarget >= 0 ? screens[flingTarget].widthM : homeWidth;
+            Vec3 rel = tp.p - head.p;
+            float r = length(rel);
+            float nr = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(kMinScreenDist, r * expf(flingVel * dt)));
+            if (r > 1e-3f) {
+                tp.p = head.p + rel * (nr / r);
+                tp.q = lookRotation(head.p - tp.p);
+                if (opt[OPT_SCREEN_KEEP_SIZE] >= 0.5f) tw = std::min(kMaxScreenW, std::max(0.3f, tw * nr / r));
+                screenMoved(flingTarget, tp, tw, nr);
             }
-            settingsDirty = true;
+            float glide = opt[OPT_SCREEN_GLIDE];
+            flingVel = glide > 0 ? flingVel * expf(-dt / glide) : 0;
+            bool atLimit = nr <= kMinScreenDist + 1e-3f || nr >= opt[OPT_SCREEN_MAX_DIST] - 1e-3f;
+            if (fabsf(flingVel) < 0.05f || atLimit) flingTarget = -2;
         }
 
         // ---- options panel: click, or hold on -/+ to repeat
@@ -1595,7 +1693,7 @@ public:
         }
         optHover = newOptHover;
         if (hit.kind == HIT_OPTIONS) {
-            bool repeatable = optRepeatAction >= 0 && optRepeatAction < ACT_CLOSE && optRepeatAction % 3 != 2;
+            bool repeatable = optRepeatAction >= 0 && optRepeatAction < ACT_CLOSE && optRepeatAction % 3 != 2;  // -/+
             if (trigDown && optHover >= 0) {
                 optionsAction(optHover);
                 haptic(activeHand, 0.25f, 8000000);
@@ -1702,16 +1800,146 @@ public:
         }
     }
 
-    void startGrab(int hand, int target) {
+    Vec3 pinchPoint(int h) const {
+        return (Vec3(joints[h][XR_HAND_JOINT_THUMB_TIP_EXT].pose.position) +
+                Vec3(joints[h][XR_HAND_JOINT_INDEX_TIP_EXT].pose.position)) * 0.5f;
+    }
+
+    // Handle bar within reach of a point (-2 = none): the nearest one in front/behind.
+    int nearBar(const Vec3& pt) {
+        int best = -2;
+        float bestZ = 0.08f;
+        auto test = [&](int i) {
+            float bs = barScale(i);
+            Vec3 l = transformPoint(inverse(barPose(i)), pt);
+            if (fabsf(l.x) < kBarW * bs * 0.5f + 0.05f && fabsf(l.y) < kBarH * bs * 0.5f + 0.05f && fabsf(l.z) < bestZ) {
+                bestZ = fabsf(l.z);
+                best = i;
+            }
+        };
+        if (anyReady()) {
+            for (int i = 0; i < kMaxStreams; ++i)
+                if (screens[i].active && screens[i].hasContent) test(i);
+        } else if (placed) {
+            test(-1);
+        }
+        return best;
+    }
+
+    // Tracked hands close to the UI: pinch a handle bar to grab it directly, press toolbar and
+    // options buttons with the index fingertip (like Quest windows within reach).
+    void updateNearField() {
+        pokeHover = -1;
+        for (int h = 0; h < 2; ++h) {
+            HandInput& hd = hands[h];
+            if (!handTracked[h] || !extHandAim || !hd.isHand || handOnKeys[h]) {
+                nearPinch[h] = false;
+                pokeArmed[h][0] = pokeArmed[h][1] = false;
+                if (grabHand == h && grabDirect) endGrab();
+                continue;
+            }
+            float ps = handAim[h].pinchStrengthIndex;
+            bool pinch = nearPinch[h] ? ps > 0.4f : ps > 0.75f;
+            if (pinch && !nearPinch[h] && grabHand < 0) {
+                int bar = nearBar(pinchPoint(h));
+                if (bar != -2) {
+                    startGrab(h, bar, -1, true);
+                    hd.triggerHeld = true;  // this pinch is the grab, not a click
+                }
+            }
+            if (!pinch && grabHand == h && grabDirect) endGrab();
+            nearPinch[h] = pinch;
+            pokeButtons(h);
+        }
+    }
+
+    void pokeButtons(int h) {
+        const XrHandJointLocationEXT& tip = joints[h][XR_HAND_JOINT_INDEX_TIP_EXT];
+        if (!(tip.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) return;
+        Vec3 T(tip.pose.position);
+        for (int k = 0; k < 2; ++k) {
+            Pose pose;
+            float w, ht;
+            bool ok = k == 0 ? toolbarPose(pose, w, ht) : optionsPose(pose, w, ht);
+            bool& armed = pokeArmed[h][k];
+            if (!ok) {
+                armed = false;
+                continue;
+            }
+            Vec3 l = transformPoint(inverse(pose), T);
+            float u = l.x / w + 0.5f, v = 0.5f - l.y / ht;
+            if (u < 0 || u > 1 || v < 0 || v > 1) {
+                armed = false;  // only a press that starts in front of the panel counts
+                continue;
+            }
+            if (k == 0 && l.z < 0.06f && l.z > -0.03f) pokeHover = std::min(TB_COUNT - 1, (int)(u * TB_COUNT));
+            if (l.z > 0.015f) {
+                armed = true;
+            } else if (l.z <= 0 && armed) {
+                armed = false;
+                if (k == 0) {
+                    toolbarAction(std::min(TB_COUNT - 1, (int)(u * TB_COUNT)), lastHead);
+                } else {
+                    float px = u * kOptW, py = v * optH;
+                    for (auto& it : optItems)
+                        if (it.action >= 0 && px >= it.x0 && px <= it.x1 && py >= it.y0 && py <= it.y1) {
+                            optionsAction(it.action);
+                            break;
+                        }
+                }
+            }
+        }
+    }
+
+    // A moved screen: keep the curved radius, the home position and the saved distance in step.
+    void screenMoved(int target, const Pose& tp, float tw, float r) {
+        if (target >= 0) {
+            screens[target].radius = r;
+            if (target == anchorScreen()) {
+                homePose = tp;
+                homeWidth = tw;
+                screenDistance = r;
+            }
+        } else {
+            screenDistance = r;
+        }
+        settingsDirty = true;
+    }
+
+    // hitT: distance along the pointer of the grabbed point (-1: the point closest to the screen center).
+    // direct: grabbed with the pinching fingers at the handle (near field) instead of the pointer.
+    void startGrab(int hand, int target, float hitT = -1, bool direct = false) {
         if (target >= 0 && !screens[target].active) return;
         grabHand = hand;
         grabTarget = target;
+        grabDirect = direct;
         Pose& tp = target >= 0 ? screens[target].pose : homePose;
+        float tw = target >= 0 ? screens[target].widthM : homeWidth;
+        grabAngW = tw / std::max(0.1f, length(tp.p - lastHead.p));
+        grabReachValid = false;
+        grabLnVel = 0;
+        flingTarget = -2;
+        grabSmoothValid = false;
+        Vec3 gp;
+        if (direct) {
+            gp = pinchPoint(hand);
+        } else {
+            Vec3 o = hands[hand].aim.p, d = rotate(hands[hand].aim.q, Vec3(0, 0, -1));
+            grabDist = hitT > 0 ? hitT : std::max(kMinScreenDist, dot(tp.p - o, d));
+            gp = o + d * grabDist;
+        }
+        // offset in the frame the update uses, so the screen does not move when grabbed
+        grabLocalOff = rotate(conj(lookRotation(lastHead.p - gp)), tp.p - gp);
+        grabW0 = std::max(tw, 0.01f);
         grabOffset = inverse(hands[hand].aim) * tp;
         if (leftDown) sendMouseButton(MOUSE_LEFT, false), leftDown = false;
         haptic(hand, 0.4f, 15000000);
     }
     void endGrab() {
+        if (grabHand >= 0 && !grabDirect && opt[OPT_SCREEN_GLIDE] > 0 && opt[OPT_SCREEN_PUSH] > 0 && fabsf(grabLnVel) > 0.6f) {
+            flingTarget = grabTarget;
+            flingVel = std::max(-6.0f, std::min(6.0f, grabLnVel));
+        }
         grabHand = -1;
         grabTarget = -2;
     }
@@ -1783,7 +2011,7 @@ public:
         int action = -1;  // clickable: option i -> i*3 minus, i*3+1 plus, i*3+2 toggle; or ACT_*
         bool on = false;
     };
-    enum { ACT_CLOSE = 1000, ACT_RESET = 1001 };
+    enum { ACT_CLOSE = 1000, ACT_RESET = 1001, ACT_TAB = 2000 };
     static constexpr int kOptW = 1400;
     static constexpr float kOptPanelW = 1.0f;     // meters
     static constexpr float kOptPanelGap = 0.40f;  // in front of the screen, towards the user
@@ -1796,7 +2024,16 @@ public:
     std::string optionsKey;
     int optRepeatAction = -1;
     int64_t optRepeatAt = 0;
+    std::string optTab = kOptions[0].group;  // group shown in the panel
 
+    static std::vector<const char*> optionGroups() {
+        std::vector<const char*> g;
+        for (auto& d : kOptions)
+            if (g.empty() || strcmp(g.back(), d.group) != 0) g.push_back(d.group);
+        return g;
+    }
+
+    // One tab per option group; the panel is as tall as the largest group.
     std::vector<UiItem> layoutOptions() {
         std::vector<UiItem> it;
         const float pad = 44, rowH = 76, btn = 60, valW = 230;
@@ -1804,14 +2041,22 @@ public:
         it.push_back({0, pad, y, kOptW - pad - 220, y + 90, "Options"});
         it.push_back({4, kOptW - pad - 180, y + 12, kOptW - pad, y + 78, "Close", ACT_CLOSE});
         y += 110;
-        const char* group = nullptr;
+        auto groups = optionGroups();
+        float tw = (kOptW - pad * 2) / groups.size();
+        for (size_t g = 0; g < groups.size(); ++g)
+            it.push_back({4, pad + g * tw + 4, y, pad + (g + 1) * tw - 4, y + 70, groups[g], ACT_TAB + (int)g,
+                          optTab == groups[g]});
+        y += 70 + 24;
+        size_t maxRows = 0;
+        for (auto* g : groups) {
+            size_t n = 0;
+            for (auto& d : kOptions) n += strcmp(d.group, g) == 0;
+            maxRows = std::max(maxRows, n);
+        }
+        float rowsEnd = y + maxRows * rowH;
         for (int i = 0; i < OPT_COUNT; ++i) {
             const OptionDef& d = kOptions[i];
-            if (!group || strcmp(group, d.group) != 0) {
-                group = d.group;
-                it.push_back({1, pad, y + 8, kOptW - pad, y + rowH, group});
-                y += rowH + 4;
-            }
+            if (optTab != d.group) continue;
             float xr = kOptW - pad, xm = xr - btn * 2 - valW;
             it.push_back({2, pad + 24, y, xm - 24, y + rowH, d.label});
             float by0 = y + (rowH - btn) / 2, by1 = by0 + btn;
@@ -1825,8 +2070,8 @@ public:
             }
             y += rowH;
         }
-        y += 26;
-        it.push_back({4, pad, y, pad + 420, y + 78, "Reset to defaults", ACT_RESET});
+        y = rowsEnd + 26;
+        it.push_back({4, pad, y, pad + 420, y + 78, "Reset this page", ACT_RESET});
         it.push_back({2, pad + 460, y, kOptW - pad, y + 78, "These can also be changed in the PC server"});
         y += 78 + 36;
         optH = (int)y;
@@ -1840,6 +2085,7 @@ public:
         w = kOptPanelW;
         h = w * optH / kOptW;
         pose = Pose(base.q, transformPoint(base, Vec3(0, 0, kOptPanelGap)));
+        bringNear(pose, 1.6f);  // a far screen: the panel stays within reach, same size
         return true;
     }
 
@@ -1849,8 +2095,14 @@ public:
             toolbarDirty = true;
             return;
         }
-        if (a == ACT_RESET) {
-            defaultOptions(opt);
+        if (a >= ACT_TAB) {
+            auto groups = optionGroups();
+            if (a - ACT_TAB < (int)groups.size()) optTab = groups[a - ACT_TAB];
+            return;
+        }
+        if (a == ACT_RESET) {  // the page shown
+            for (int i = 0; i < OPT_COUNT; ++i)
+                if (optTab == kOptions[i].group) opt[i] = kOptions[i].def;
         } else {
             int i = a / 3, k = a % 3;
             if (i >= OPT_COUNT) return;
@@ -1886,6 +2138,7 @@ public:
         optItems = layoutOptions();
         std::string key = std::to_string(optHover);
         for (auto& i : optItems) key += "|" + i.text + (i.on ? "1" : "0");
+        key += "|" + optTab;
         if (key == optionsKey && optionsSwapchain.handle) return;
         if (!optionsSwapchain.handle && !createSwapchain(optionsSwapchain, kOptW, optH)) return;
         if (!midRenderItems) return;
@@ -2241,7 +2494,7 @@ public:
                 XrGeometryInstanceTransformFB gt{XR_TYPE_GEOMETRY_INSTANCE_TRANSFORM_FB};
                 gt.baseSpace = deskSpace();
                 gt.time = fs.predictedDisplayTime;
-                gt.pose = deskPose;
+                gt.pose = deskEffective();
                 gt.scale = {deskW, 1, deskD};
                 xrGeometryInstanceSetTransformFB_(deskGeometry, &gt);
             }
@@ -2276,7 +2529,8 @@ public:
                 auto drawBar = [&](int idx) {
                     Pose bp = barPose(idx);
                     bool hot = (hit.kind == HIT_BAR && hit.index == idx) || (grabHand >= 0 && grabTarget == idx);
-                    renderer.drawQuad(vp, bp.p, rotate(bp.q, Vec3(1, 0, 0)), rotate(bp.q, Vec3(0, 1, 0)), kBarW, kBarH,
+                    float bs = barScale(idx);
+                    renderer.drawQuad(vp, bp.p, rotate(bp.q, Vec3(1, 0, 0)), rotate(bp.q, Vec3(0, 1, 0)), kBarW * bs, kBarH * bs,
                                       hot ? barHot : barIdle, hot ? 0.9f : 0.45f);
                 };
                 if (anyReady()) {
@@ -2289,8 +2543,9 @@ public:
                 // desk window outline while placing it
                 // (blue = follow the hands, filling up green while they hold still; green flash = confirmed)
                 bool justPlaced = deskConfirmedUs && now - deskConfirmedUs < 700000;
-                if (deskPlacing || justPlaced) {
-                    Pose dp = stageValid && stageSpace ? stageInApp * deskPose : deskPose;
+                bool editingDesk = deskOn && optionsOpen && optTab == kOptions[OPT_DESK_WIDTH].group;
+                if (deskPlacing || justPlaced || editingDesk) {
+                    Pose dp = stageValid && stageSpace ? stageInApp * deskEffective() : deskEffective();
                     Vec3 c[4] = {transformPoint(dp, Vec3(-deskW / 2, 0, -deskD / 2)),
                                  transformPoint(dp, Vec3(deskW / 2, 0, -deskD / 2)),
                                  transformPoint(dp, Vec3(deskW / 2, 0, deskD / 2)),

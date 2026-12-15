@@ -294,12 +294,14 @@ struct Gui {
         }
         if (!ImGui::IsAnyItemActive()) memcpy(opts, st.options, sizeof(opts));
         const char* group = nullptr;
+        bool open = false;
         for (int i = 0; i < OPT_COUNT; ++i) {
             const OptionDef& d = kOptions[i];
             if (!group || strcmp(group, d.group) != 0) {
                 group = d.group;
-                ImGui::TextDisabled("%s", group);
+                open = ImGui::CollapsingHeader(group);
             }
+            if (!open) continue;
             ImGui::PushID(i);
             if (!d.unit) {
                 bool on = opts[i] >= 0.5f;

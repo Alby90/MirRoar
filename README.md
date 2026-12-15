@@ -35,7 +35,7 @@ Ready-to-use builds are on the [Releases page](https://github.com/Alby90/MirRoar
 | Trigger | thumb + index pinch | left click (hold to drag) |
 | A / X | thumb + middle pinch | right click |
 | Thumbstick | thumb + ring pinch, move the hand up/down | scroll |
-| Grip (hold) | pinch the **handle** under a screen | grab and move the screen (thumbstick: distance / size) |
+| Grip (hold) | pinch the **handle** under a screen (with the pointer, or directly with your fingers when it is within reach) | grab and move the screen; it stays where you grabbed it and follows your hand. Push your hand away or pull it in to send the screen far away or bring it close (quick gestures go further, and a quick release keeps it gliding); thumbstick: distance / size |
 | B / Y | *Keyboard* button | Quest keyboard (text is typed on the PC) |
 | Right thumbstick click | *Flat/Curved* button | flat or curved screens |
 | Left thumbstick click | *Recenter* button | bring the screens back in front of you |
@@ -47,12 +47,20 @@ The trigger (or pinch) of the other hand makes it the active pointer.
 
 - **Esc**, **Tab**.
 - **Ctrl / Alt / Shift / Win**: stay pressed until the next key or click. Pressing Win twice opens the Start menu.
+Within reach, toolbar and Options buttons can also be pressed with your index fingertip.
+
 - **Screen**: cycles Screen 1 → Screen 2 → … → all screens. The choice is remembered.
 - **Environment**, **Flat/Curved**, **Recenter**.
 - **Desk**: a passthrough window over your real keyboard, visible in virtual environments. Press *Desk*, then rest both hands flat on the keyboard, one at each end: the distance between them sets the width, and the hands set the position and tilt. Hold them still for 2 seconds (the green bar fills up) to confirm. With a controller instead: hold it over the center of the keyboard and pull the trigger; the thumbstick changes width and depth. Press *Desk* during placement to cancel, or afterwards to remove the window. It stays fixed in the room even when you recenter.
 - **Typing with tracked hands**: while a hand rests inside the desk window, its pointer is switched off, so typing doesn't move the PC cursor or click.
 
-- **Options**: fine-tuning of the two-hand desk placement and of the pointer switch-off while typing, with -/+ buttons. The same options appear in the server control panel (*Headset options*) while the headset is connected, so you can also tune them from the PC; changes on either side apply immediately.
+- **Options**: one page per group, with -/+ buttons:
+  - *Desk window*: width, depth, height, left/right, forward/back, rotation and tilt of the placed window (placing it again clears the adjustments);
+  - *Desk placement*: how the two-hand placement measures the keyboard;
+  - *Typing with hands*: when the pointer switches off;
+  - *Screens*: grow with distance (same apparent size, like Quest windows), push/pull sensitivity, momentum, maximum distance.
+
+  The same options appear in the server control panel (*Headset options*) while the headset is connected, so you can also tune them from the PC; changes on either side apply immediately.
 
 Position, size, environment, desk window and options are saved in the headset between sessions.
 
