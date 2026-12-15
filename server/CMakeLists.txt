@@ -19,9 +19,12 @@ set(CORE_SOURCES
   src/core/stats.cpp
   src/core/session.cpp
   src/core/server.cpp
+  src/core/pairing.cpp
+  ../common/crypto/monocypher.c
 )
 set(GUI_SOURCES
   src/gui/gui.cpp
+  src/gui/device_tab.cpp
   ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
   ${IMGUI}/backends/imgui_impl_sdl3.cpp ${IMGUI}/backends/imgui_impl_sdlrenderer3.cpp
   ${IMPLOT}/implot.cpp ${IMPLOT}/implot_items.cpp
@@ -34,9 +37,10 @@ if(WIN32)
     src/platform/win/encoder_mf.cpp
     src/platform/win/input_win.cpp
     src/platform/win/audio_wasapi.cpp
+    src/platform/win/virtual_display_win.cpp
     res/server.rc
   )
-  set(PLATFORM_LIBS d3d11 dxgi mfplat mfuuid mf strmiids ole32 oleaut32 uuid ws2_32 iphlpapi winmm ksuser shell32 advapi32)
+  set(PLATFORM_LIBS d3d11 dxgi mfplat mfuuid mf strmiids ole32 oleaut32 uuid ws2_32 iphlpapi winmm ksuser shell32 advapi32 bcrypt)
 else()
   message(FATAL_ERROR "Linux platform layer not implemented yet (src/platform/linux)")
 endif()

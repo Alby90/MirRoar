@@ -18,6 +18,7 @@ static std::string ipToString(uint32_t addrNet) {
 
 bool Server::start(const ServerConfig& cfg) {
     cfg_ = cfg;
+    pairing_.load(configDir());
     running_ = true;
     {
         std::lock_guard<std::mutex> lk(monM_);
@@ -39,11 +40,48 @@ void Server::stop() {
     if (adb_.joinable()) adb_.join();
     if (statsT_.joinable()) statsT_.join();
     std::unique_ptr<Session> s;
+    std::vector<std::unique_ptr<Session>> pend;
     {
         std::lock_guard<std::mutex> lk(m_);
         s = std::move(session_);
+        pend = std::move(pending_);
+        pending_.clear();
     }
     if (s) s->stop();
+    for (auto& p : pend) p->stop();
+}
+
+void Server::reapPending() {
+    std::vector<std::unique_ptr<Session>> dead;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (!(*it)->alive()) {
+                dead.push_back(std::move(*it));
+                it = pending_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& d : dead) d->stop();
+}
+
+void Server::promote(Session* s) {
+    std::unique_ptr<Session> old;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        auto it = std::find_if(pending_.begin(), pending_.end(), [&](auto& p) { return p.get() == s; });
+        if (it == pending_.end()) return;  // server stopping
+        old = std::move(session_);
+        session_ = std::move(*it);
+        pending_.erase(it);
+    }
+    if (old) {
+        if (old->alive()) logf("%s replaces %s", s->peer().c_str(), old->peer().c_str());
+        old->stop();
+    }
+    stats_.reset();
 }
 
 bool Server::openListener() {
@@ -95,7 +133,10 @@ void Server::acceptLoop() {
         FD_ZERO(&rs);
         FD_SET(ls, &rs);
         timeval tv{0, 200000};
-        if (select((int)ls + 1, &rs, nullptr, nullptr, &tv) <= 0) continue;
+        if (select((int)ls + 1, &rs, nullptr, nullptr, &tv) <= 0) {
+            reapPending();
+            continue;
+        }
         sockaddr_in peer{};
         socklen_t plen = sizeof(peer);
         socket_t cs = noInherit(accept(ls, (sockaddr*)&peer, &plen));
@@ -103,25 +144,46 @@ void Server::acceptLoop() {
         char ip[64];
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
         std::string peerStr = ip;
-        if (peerStr == "127.0.0.1") peerStr = "USB";
-        else peerStr = "Wi-Fi/LAN " + peerStr;
+        bool local = peerStr == "127.0.0.1";
+        peerStr = local ? "USB" : "Wi-Fi/LAN " + peerStr;
 
-        std::unique_ptr<Session> old;
+        reapPending();
         ServerConfig cfg;
+        std::vector<std::unique_ptr<Session>> evicted;
         {
+            // Connections still unauthenticated are capped (2 per address, 8 in all). When full, the oldest one
+            // makes room: a flood can't lock the real headset out, and USB is never refused.
             std::lock_guard<std::mutex> lk(m_);
-            old = std::move(session_);
+            auto evictOldest = [&](const std::string& onlyPeer) {
+                for (auto it = pending_.begin(); it != pending_.end(); ++it)
+                    if (!(*it)->local() && (onlyPeer.empty() || (*it)->peer() == onlyPeer)) {
+                        evicted.push_back(std::move(*it));
+                        pending_.erase(it);
+                        return;
+                    }
+            };
+            if (!local) {
+                int fromPeer = 0, remote = 0;
+                for (auto& p : pending_) {
+                    if (p->local()) continue;
+                    ++remote;
+                    if (p->peer() == peerStr) ++fromPeer;
+                }
+                if (fromPeer >= 2) evictOldest(peerStr);
+                else if (remote >= 8) evictOldest("");
+            }
             cfg = cfg_;
         }
-        if (old) {
-            if (old->alive()) logf("New connection from %s: replacing %s", peerStr.c_str(), old->peer().c_str());
-            old->stop();
+        for (auto& e : evicted) e->stop();
+        // The new connection only replaces the current headset once it is authenticated (see promote).
+        auto s = std::make_unique<Session>(cs, cfg, peerStr, local, &stats_, &pairing_,
+                                           [this](Session* t) { promote(t); });
+        Session* raw = s.get();
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            pending_.push_back(std::move(s));
         }
-        stats_.reset();
-        auto s = std::make_unique<Session>(cs, cfg, peerStr, &stats_);
-        s->start();
-        std::lock_guard<std::mutex> lk(m_);
-        session_ = std::move(s);
+        raw->start();
     }
 }
 
@@ -251,6 +313,7 @@ void Server::applyConfig(const ServerConfig& cfg) {
         old = cfg_;
         cfg_ = cfg;
         if (session_) session_->updateConfig(cfg);
+        for (auto& p : pending_) p->updateConfig(cfg);
     }
     if (cfg.port != old.port) {
         closeListener();
@@ -270,6 +333,16 @@ void Server::setHeadsetOptions(const float* v) {
     if (session_ && session_->alive()) session_->setHeadsetOptions(v);
 }
 
+void Server::forgetHeadset(const std::string& keyHex) {
+    pairing_.forget(keyHex);
+    bool connected;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        connected = session_ && session_->clientKeyHex() == keyHex;
+    }
+    if (connected) disconnectClient();  // forgetting it also cuts it off now
+}
+
 void Server::disconnectClient() {
     std::unique_ptr<Session> s;
     {
@@ -278,6 +351,7 @@ void Server::disconnectClient() {
     }
     if (s) {
         logf("Headset disconnected from the PC");
+        s->sayGoodbye();
         s->stop();
     }
     stats_.reset();

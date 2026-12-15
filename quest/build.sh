@@ -27,12 +27,13 @@ mkdir -p "$OUT/apk/lib/arm64-v8a" "$OUT/classes" "$OUT/dex" "$OUT/obj"
 echo "[1/5] native"
 GLUE="$NDK/sources/android/native_app_glue"
 "$TC/clang.exe" --target=aarch64-linux-android$API -O2 -fPIC -c "$GLUE/android_native_app_glue.c" -o "$OUT/obj/glue.o"
+"$TC/clang.exe" --target=aarch64-linux-android$API -O3 -fPIC -c ../common/crypto/monocypher.c -o "$OUT/obj/monocypher.o"
 "$TC/clang++.exe" --target=aarch64-linux-android$API -std=c++17 -O2 -fPIC -shared \
   -Wall -Wno-unused-parameter -Wno-missing-field-initializers \
   -I"$GLUE" -I"$OXR/headers/include" \
-  src/*.cpp "$OUT/obj/glue.o" \
+  src/*.cpp "$OUT/obj/glue.o" "$OUT/obj/monocypher.o" \
   -L"$OXR/openxr_loader/libs/android.arm64-v8a" -lopenxr_loader \
-  -landroid -llog -lEGL -lGLESv3 -lmediandk -laaudio \
+  -landroid -llog -lEGL -lGLESv3 -lmediandk -lcamera2ndk -laaudio \
   -static-libstdc++ -u ANativeActivity_onCreate -Wl,--no-undefined -Wl,-z,max-page-size=16384 -s \
   -o "$OUT/apk/lib/arm64-v8a/libmirroar.so"
 cp "$OXR/openxr_loader/libs/android.arm64-v8a/libopenxr_loader.so" "$OUT/apk/lib/arm64-v8a/"

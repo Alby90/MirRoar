@@ -27,6 +27,10 @@
 #include <vector>
 
 #include "audio_player.h"
+#include <sys/system_properties.h>
+
+#include "camera_feed.h"
+#include "hand_model.h"
 #include "common.h"
 #include "keymap.h"
 #include "../../common/options.h"
@@ -109,6 +113,7 @@ struct Screen {
     std::atomic<bool> active{false};
     std::atomic<bool> ready{false};
     int videoW = 0, videoH = 0, srcW = 1, srcH = 1;
+    int videoCodec = 0;
     std::atomic<float> curX{0.5f}, curY{0.5f};
     std::atomic<bool> curVisible{false};
     std::atomic<bool> cursorDirty{true};
@@ -166,11 +171,18 @@ static const char* kEnvNames[ENV_COUNT] = {"Passthrough", "Studio", "Space", "Da
 
 constexpr int kToolbarW = 2400, kToolbarH = 200;
 constexpr float kBarW = 0.32f, kBarH = 0.022f, kBarGap = 0.035f;
-constexpr float kMaxScreenW = 80.0f, kMinScreenDist = 0.4f;
 
 class App : public NetClient::Handler {
 public:
     explicit App(android_app* a) : app_(a), net_(this) { defaultOptions(opt); }
+
+    // Screen limits, from the options: every screen on its own, within [min, max] width and distance.
+    float minScreenDist() const { return std::min(opt[OPT_SCREEN_MIN_DIST], opt[OPT_SCREEN_MAX_DIST]); }
+    float clampScreenDist(float d) const { return std::min(opt[OPT_SCREEN_MAX_DIST], std::max(minScreenDist(), d)); }
+    float clampScreenW(float w) const {
+        float lo = opt[OPT_SCREEN_MIN_W], hi = std::max(lo, opt[OPT_SCREEN_MAX_W]);
+        return std::min(hi, std::max(lo, w));
+    }
 
     android_app* app_;
     bool resumed = false;
@@ -190,6 +202,7 @@ public:
 
     bool extPassthrough = false, extCylinder = false, extRefreshRate = false, extLayerSettings = false;
     bool extHandTracking = false, extHandAim = false, extTriangleMesh = false, extTimespec = false;
+    bool extHandMesh = false;
     PFN_xrConvertTimeToTimespecTimeKHR xrConvertTimeToTimespecTimeKHR_ = nullptr;
     int64_t displayUs = 0;  // predicted display time of the current frame, monoUs clock
     int64_t lastStatsSend = 0;
@@ -209,6 +222,28 @@ public:
     PFN_xrCreateTriangleMeshFB xrCreateTriangleMeshFB_ = nullptr;
     PFN_xrCreateGeometryInstanceFB xrCreateGeometryInstanceFB_ = nullptr;
     PFN_xrGeometryInstanceSetTransformFB xrGeometryInstanceSetTransformFB_ = nullptr;
+    // real hands: the passthrough RGB cameras paint the hand model
+    PassthroughCameras ptCams;
+    struct CamImage {
+        GLuint tex = 0;
+        AImage* image = nullptr;
+        EGLImageKHR egl = EGL_NO_IMAGE_KHR;
+        int64_t tsNs = 0;
+    } camImg[2];
+    struct RetiredCam {
+        AImage* image;
+        EGLImageKHR egl;
+        uint64_t releaseAt;
+    };
+    std::vector<RetiredCam> camRetired;
+    bool camPermAsked = false, camFailed = false;
+    int64_t camRetryUs = 0, camPropsUs = 0;
+    bool camTest = false;  // debug.mirroar.camtest=1: camera image on a plane over passthrough (calibration check)
+    HandCamera handCams[2];
+    int handCamCount = 0;
+    XrHandJointLocationEXT capJoints[2][XR_HAND_JOINT_COUNT_EXT];
+    std::vector<float> capPos[2];
+    PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
 
     PFN_xrCreateHandTrackerEXT xrCreateHandTrackerEXT_ = nullptr;
     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
@@ -216,6 +251,17 @@ public:
     XrHandJointLocationEXT joints[2][XR_HAND_JOINT_COUNT_EXT];
     bool handTracked[2] = {false, false};
     XrHandTrackingAimStateFB handAim[2];
+    XrHandTrackingScaleFB handScale[2];
+    PFN_xrGetHandMeshFB xrGetHandMeshFB_ = nullptr;
+    HandModel handModels[2];
+    Swapchain overlaySwapchains[2];  // hands and pointers drawn over the screens
+    float lastScreenLimits[3] = {};
+    bool overlayFailed = false;      // could not create them: hands stay in the normal layer
+
+    // toolbar visibility (OPT_TOOLBAR_MODE)
+    bool toolbarShown = true;
+    int64_t toolbarShownSince = 0, toolbarShownUntil = 0;
+    bool pokeNearToolbar = false;
 
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction actAim = XR_NULL_HANDLE, actTrigger = XR_NULL_HANDLE, actSqueeze = XR_NULL_HANDLE,
@@ -384,23 +430,26 @@ public:
             std::lock_guard<std::mutex> lk(streamM);
             s.videoW = (int)c.width;
             s.videoH = (int)c.height;
+            s.videoCodec = (int)c.codec;
             s.srcW = c.srcWidth ? (int)c.srcWidth : s.videoW;
             s.srcH = c.srcHeight ? (int)c.srcHeight : s.videoH;
         }
         if (!s.active.exchange(true)) layoutNeeded = true;
         toolbarDirty = true;
-        LOGI("stream %u: %ux%u (monitor %ux%u)", c.stream, c.width, c.height, c.srcWidth, c.srcHeight);
+        LOGI("stream %u: %s %ux%u (monitor %ux%u)", c.stream, codecName(c.codec), c.width, c.height, c.srcWidth,
+             c.srcHeight);
     }
     void onVideoFrame(const SVideoFrame& f, const uint8_t* data, size_t len, int64_t recvUs) override {
         const int stream = (int)f.stream;
         const bool key = (f.flags & FRAME_KEY) != 0;
         const uint64_t ts = f.captureUs;
         Screen& s = screens[stream];
-        int w, h;
+        int w, h, codec;
         {
             std::lock_guard<std::mutex> lk(streamM);
             w = s.videoW;
             h = s.videoH;
+            codec = s.videoCodec;
         }
         if (w <= 0 || !s.active) return;
         if (net_.clockSynced()) {
@@ -417,7 +466,7 @@ public:
             s.infos.push_back(fi);
             while (s.infos.size() > 64) s.infos.pop_front();
         }
-        if (!s.decoder.submit(data, len, ts, key, w, h)) {
+        if (!s.decoder.submit(data, len, ts, key, w, h, codec)) {
             if (!key) s.dropped++;
             int64_t now = monoUs();
             if (now - s.lastIdrRequest > 500000) {
@@ -493,6 +542,11 @@ public:
         toolbarDirty = true;
     }
     bool keyboardVisible() { return midIsKeyboard && jni->CallBooleanMethod(activity, midIsKeyboard); }
+    jmethodID midHasCamPerm = nullptr, midReqCamPerm = nullptr;
+    bool hasCameraPermission() { return midHasCamPerm && jni->CallBooleanMethod(activity, midHasCamPerm); }
+    void requestCameraPermission() {
+        if (midReqCamPerm) jni->CallVoidMethod(activity, midReqCamPerm);
+    }
 
     // ============================================================== settings
     std::string settingsPath() { return std::string(app_->activity->internalDataPath) + "/settings.txt"; }
@@ -520,8 +574,8 @@ public:
             }
             else std::getline(f, key);
         }
-        homeWidth = std::min(kMaxScreenW, std::max(0.3f, homeWidth));
-        screenDistance = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(0.4f, screenDistance));
+        homeWidth = clampScreenW(homeWidth);
+        screenDistance = clampScreenDist(screenDistance);
         for (auto& s : screens) s.widthM = homeWidth;
     }
 
@@ -545,6 +599,8 @@ public:
         stringClass = (jclass)jni->NewGlobalRef(jni->FindClass("java/lang/String"));
         midSetKeyboard = jni->GetMethodID(activityClass, "setKeyboardVisible", "(Z)V");
         midIsKeyboard = jni->GetMethodID(activityClass, "isKeyboardVisible", "()Z");
+        midHasCamPerm = jni->GetMethodID(activityClass, "hasCameraPermission", "()Z");
+        midReqCamPerm = jni->GetMethodID(activityClass, "requestCameraPermission", "()V");
         midRenderPanel = jni->GetStaticMethodID(activityClass, "renderPanel", "(Ljava/lang/String;Ljava/lang/String;II)[I");
         midRenderToolbar = jni->GetStaticMethodID(activityClass, "renderToolbar", "([Ljava/lang/String;IIII)[I");
         midRenderItems = jni->GetStaticMethodID(activityClass, "renderItems", "(II[I[F[Ljava/lang/String;[I)[I");
@@ -590,6 +646,7 @@ public:
         opt(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME, extLayerSettings);
         opt(XR_EXT_HAND_TRACKING_EXTENSION_NAME, extHandTracking);
         if (extHandTracking) opt(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME, extHandAim);
+        if (extHandTracking) opt(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME, extHandMesh);
         if (extPassthrough) opt(XR_FB_TRIANGLE_MESH_EXTENSION_NAME, extTriangleMesh);
         opt(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME, extTimespec);
         LOGI("ext: passthrough=%d cylinder=%d refresh=%d layerSettings=%d hands=%d handAim=%d mesh=%d", extPassthrough,
@@ -635,7 +692,9 @@ public:
             proc("xrCreateGeometryInstanceFB", xrCreateGeometryInstanceFB_);
             proc("xrGeometryInstanceSetTransformFB", xrGeometryInstanceSetTransformFB_);
         }
+        if (extHandMesh) proc("xrGetHandMeshFB", xrGetHandMeshFB_);
         if (extTimespec) proc("xrConvertTimeToTimespecTimeKHR", xrConvertTimeToTimespecTimeKHR_);
+        if (extTimespec) proc("xrConvertTimespecTimeToTimeKHR", xrConvertTimespecTimeToTimeKHR_);
         if (extHandTracking) {
             proc("xrCreateHandTrackerEXT", xrCreateHandTrackerEXT_);
             proc("xrLocateHandJointsEXT", xrLocateHandJointsEXT_);
@@ -855,6 +914,7 @@ public:
             ci.hand = h == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
             ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
             if (XR_FAILED(xrCreateHandTrackerEXT_(session, &ci, &handTrackers[h]))) handTrackers[h] = XR_NULL_HANDLE;
+            if (extHandMesh && handTrackers[h]) handModels[h].load(xrGetHandMeshFB_, handTrackers[h]);
         }
     }
 
@@ -925,7 +985,7 @@ public:
     // Starts/pauses passthrough and its two layers according to the environment and the desk window.
     void updatePassthroughState() {
         if (!passthrough) return;
-        bool wantRecon = envMode == ENV_PASSTHROUGH && reconLayer;
+        bool wantRecon = (envMode == ENV_PASSTHROUGH || camTest) && reconLayer;
         bool wantDesk = deskOn && envMode != ENV_PASSTHROUGH && deskGeometry;
         bool wantRun = wantRecon || wantDesk;
         if (wantRun && !ptRunning) {
@@ -957,8 +1017,11 @@ public:
         hello.maxWidth = 3840;
         hello.maxHeight = 2160;
         hello.monitorMask = savedMonitorMask;
+        hello.codecMask = VideoDecoder::supportedCodecs();
+        LOGI("decoders: H.264%s%s", hello.codecMask & (1u << CODEC_HEVC) ? ", HEVC" : "",
+             hello.codecMask & (1u << CODEC_AV1) ? ", AV1" : "");
         strcpy(hello.deviceName, "Meta Quest");
-        net_.start(hello);
+        net_.start(hello, app_->activity->internalDataPath);
         return true;
     }
 
@@ -1077,7 +1140,11 @@ public:
         Vec3 toHome = homePose.p - head.p;
         float baseYaw = dirYaw(Vec3(toHome.x, 0, toHome.z));
         float d = std::max(0.6f, length(Vec3(toHome.x, 0, toHome.z)));
-        const float gap = 0.06f;
+        // all arranged screens get the size of the main one (a screen that appears later, e.g. switching
+        // from one screen to all, would otherwise keep a stale size)
+        homeWidth = clampScreenW(homeWidth);
+        for (int i : order) screens[i].widthM = homeWidth;
+        const float gap = 0.06f * std::max(1.0f, d / 2.2f);
         // angular width of each screen, then offsets relative to the anchor
         std::vector<float> ang(order.size());
         for (size_t k = 0; k < order.size(); ++k) {
@@ -1113,15 +1180,18 @@ public:
         Pose base = a >= 0 ? screens[a].pose : homePose;
         float sh = a >= 0 ? screens[a].heightM() : panelHeightM();
         float sw = a >= 0 ? screens[a].widthM : homeWidth;
-        w = std::min(1.7f, std::max(1.1f, sw * 0.75f));
+        // as wide as the screen it belongs to
+        w = sw;
         h = w * kToolbarH / kToolbarW;
-        pose = Pose(base.q, transformPoint(base, Vec3(0, -(sh * 0.5f + kBarGap * 2 * barScale(a) + h * 0.5f), 0)));
-        // under a far screen it stays within reach (like the Quest's own bar)
+        // below the move handle (and below its whole grab area), plus an adjustable gap, so pointing at the
+        // handle never lands on the toolbar
+        float s = barScale(a);
+        float below = sh * 0.5f + (kBarGap + kBarH * 1.25f + opt[OPT_TOOLBAR_GAP]) * s + h * 0.5f;
+        pose = Pose(base.q, transformPoint(base, Vec3(0, -below, 0)));
+        // under a far screen it stays within reach (like the Quest's own bar), shrunk so it still looks as wide
         float k = bringNear(pose, 2.4f);
-        if (k < 1.0f) {
-            w = std::max(1.0f, w * k);
-            h = w * kToolbarH / kToolbarW;
-        }
+        w *= k;
+        h *= k;
         return placed;
     }
     // Handle bars grow with the distance so a far (giant) screen can still be grabbed.
@@ -1144,6 +1214,26 @@ public:
         pose.q = lookRotation(lastHead.p - pose.p);
         return maxDist / d;
     }
+
+    // ============================================================== toolbar visibility
+    enum { TOOLBAR_AUTO, TOOLBAR_ALWAYS, TOOLBAR_HIDDEN };
+    int toolbarMode() const { return (int)(opt[OPT_TOOLBAR_MODE] + 0.5f); }
+    // Auto mode: shown while the pointer or a fingertip is on it, or while it is in use; then it lingers.
+    void updateToolbarVisibility(int64_t now) {
+        int mode = toolbarMode();
+        bool want = mode == TOOLBAR_ALWAYS ||
+                    (mode == TOOLBAR_AUTO && (hit.kind == HIT_TOOLBAR || pokeNearToolbar || latched != 0 || deskPlacing ||
+                                              optionsOpen || !anyReady() || keyboardVisible()));
+        if (want) {
+            if (!toolbarShown) toolbarShownSince = now;
+            toolbarShown = true;
+            toolbarShownUntil = now + 1500000;
+        } else if (mode == TOOLBAR_HIDDEN || now > toolbarShownUntil) {
+            toolbarShown = false;
+        }
+    }
+    // Clicks count only once it has been visible for a moment (pointing at it is what reveals it).
+    bool toolbarUsable(int64_t now) const { return toolbarShown && now - toolbarShownSince > 200000; }
 
     // ============================================================== hit testing
     static bool hitRect(const Pose& pose, float w, float h, const Vec3& o, const Vec3& d, float& u, float& v, float& t) {
@@ -1198,9 +1288,14 @@ public:
         }
         Pose tp;
         float tw, th;
-        if (toolbarPose(tp, tw, th) && hitRect(tp, tw, th, o, d, u, v, t) && t < best.t)
+        // toolbar and options are drawn over the screens: while visible they win wherever they are seen.
+        // Hidden in auto mode, the toolbar still answers to the pointer (pointing there brings it back),
+        // but only where nothing is in front of it, so it never swallows clicks meant for another screen.
+        // The move handles keep priority: where they overlap the toolbar, the handle is what gets grabbed.
+        if (toolbarMode() != TOOLBAR_HIDDEN && best.kind != HIT_BAR && toolbarPose(tp, tw, th) &&
+            hitRect(tp, tw, th, o, d, u, v, t) && (toolbarShown || t < best.t))
             best = {HIT_TOOLBAR, -1, u, v, t, o + d * t};
-        if (optionsPose(tp, tw, th) && hitRect(tp, tw, th, o, d, u, v, t) && t < best.t)
+        if (optionsPose(tp, tw, th) && hitRect(tp, tw, th, o, d, u, v, t))
             best = {HIT_OPTIONS, -1, u, v, t, o + d * t};
         return best;
     }
@@ -1318,6 +1413,12 @@ public:
             locs.jointLocations = joints[h];
             handAim[h] = {XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
             if (extHandAim) locs.next = &handAim[h];
+            handScale[h] = {XR_TYPE_HAND_TRACKING_SCALE_FB};
+            handScale[h].overrideHandScale = XR_FALSE;
+            if (extHandMesh) {
+                if (extHandAim) handAim[h].next = &handScale[h];
+                else locs.next = &handScale[h];
+            }
             if (XR_SUCCEEDED(xrLocateHandJointsEXT_(handTrackers[h], &li, &locs)) && locs.isActive) handTracked[h] = true;
         }
     }
@@ -1565,7 +1666,18 @@ public:
             Vec3 d = rotate(ah.aim.q, Vec3(0, 0, -1));
             hit = pick(o, d);
         }
-        int newHover = hit.kind == HIT_TOOLBAR ? std::min(TB_COUNT - 1, (int)(hit.u * TB_COUNT)) : pokeHover;
+        updateToolbarVisibility(now);
+        // screen size limits changed (options panel or PC): bring every screen within them
+        {
+            float lim[3] = {opt[OPT_SCREEN_MIN_W], opt[OPT_SCREEN_MAX_W], opt[OPT_SCREEN_MIN_DIST]};
+            if (memcmp(lim, lastScreenLimits, sizeof(lim)) != 0) {
+                memcpy(lastScreenLimits, lim, sizeof(lim));
+                for (auto& s : screens) s.widthM = clampScreenW(s.widthM);
+                homeWidth = clampScreenW(homeWidth);
+            }
+        }
+        int newHover = hit.kind == HIT_TOOLBAR && toolbarUsable(now) ? std::min(TB_COUNT - 1, (int)(hit.u * TB_COUNT))
+                                                                     : pokeHover;
         if (newHover != hoverButton) {
             hoverButton = newHover;
             toolbarDirty = true;
@@ -1575,6 +1687,13 @@ public:
         bool trigDown = trig && !ah.triggerHeld;
         bool trigUp = !trig && ah.triggerHeld;
         ah.triggerHeld = trig;
+
+        // pairing with a new PC: the user confirms the code in the headset as well
+        if (trigDown && net_.waitingForUser()) {
+            net_.userConfirmed();
+            haptic(activeHand, 0.5f, 20000000);
+            trigDown = false;
+        }
 
         // ---- desk window placement with a controller: follow the pointer origin, confirm with a click
         if (deskPlacing && !handPlacing && ah.aimValid && !ah.isHand) {
@@ -1641,7 +1760,7 @@ public:
                 }
                 grabPrevReach = reach;
                 grabReachValid = true;
-                float nd = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(kMinScreenDist, grabDist * expf(lnStep)));
+                float nd = clampScreenDist(grabDist * expf(lnStep));
                 if (dt > 0) grabLnVel += (logf(nd / grabDist) / dt - grabLnVel) * 0.35f;
                 grabDist = nd;
                 gp = hd.aim.p + rotate(hd.aim.q, Vec3(0, 0, -1)) * grabDist;
@@ -1658,29 +1777,35 @@ public:
                 float r = length(c - head.p);
                 if (opt[OPT_SCREEN_KEEP_SIZE] >= 0.5f) tw = grabAngW * r;
                 else tw *= 1.0f + dx * dt * 1.2f;
-                tw = std::min(kMaxScreenW, std::max(0.3f, tw));
             }
             tp.p = gp + rotate(q, grabLocalOff * (tw / grabW0));
             tp.q = lookRotation(head.p - tp.p);
             float r = length(tp.p - head.p);
+            // never closer than the minimum distance, even when moved directly with the hand
+            if (r < minScreenDist() && r > 1e-3f) {
+                tp.p = head.p + (tp.p - head.p) * (minScreenDist() / r);
+                r = minScreenDist();
+            }
+            tw = clampScreenW(tw);
             grabAngW = tw / std::max(r, 0.1f);
-            screenMoved(grabTarget, tp, tw, r);
+            screenMoved(grabTarget, tp, tw, r);  // only this screen: the others never move or resize with it
         } else if (grabHand < 0 && flingTarget != -2) {
             // momentum: the screen keeps gliding away/closer after a quick release, slowing down
             Pose& tp = flingTarget >= 0 ? screens[flingTarget].pose : homePose;
             float& tw = flingTarget >= 0 ? screens[flingTarget].widthM : homeWidth;
             Vec3 rel = tp.p - head.p;
             float r = length(rel);
-            float nr = std::min(opt[OPT_SCREEN_MAX_DIST], std::max(kMinScreenDist, r * expf(flingVel * dt)));
+            float nr = clampScreenDist(r * expf(flingVel * dt));
             if (r > 1e-3f) {
                 tp.p = head.p + rel * (nr / r);
                 tp.q = lookRotation(head.p - tp.p);
-                if (opt[OPT_SCREEN_KEEP_SIZE] >= 0.5f) tw = std::min(kMaxScreenW, std::max(0.3f, tw * nr / r));
+                if (opt[OPT_SCREEN_KEEP_SIZE] >= 0.5f) tw *= nr / r;
+                tw = clampScreenW(tw);
                 screenMoved(flingTarget, tp, tw, nr);
             }
             float glide = opt[OPT_SCREEN_GLIDE];
             flingVel = glide > 0 ? flingVel * expf(-dt / glide) : 0;
-            bool atLimit = nr <= kMinScreenDist + 1e-3f || nr >= opt[OPT_SCREEN_MAX_DIST] - 1e-3f;
+            bool atLimit = nr <= minScreenDist() + 1e-3f || nr >= opt[OPT_SCREEN_MAX_DIST] - 1e-3f;
             if (fabsf(flingVel) < 0.05f || atLimit) flingTarget = -2;
         }
 
@@ -1830,6 +1955,7 @@ public:
     // options buttons with the index fingertip (like Quest windows within reach).
     void updateNearField() {
         pokeHover = -1;
+        pokeNearToolbar = false;
         for (int h = 0; h < 2; ++h) {
             HandInput& hd = hands[h];
             if (!handTracked[h] || !extHandAim || !hd.isHand || handOnKeys[h]) {
@@ -1860,7 +1986,7 @@ public:
         for (int k = 0; k < 2; ++k) {
             Pose pose;
             float w, ht;
-            bool ok = k == 0 ? toolbarPose(pose, w, ht) : optionsPose(pose, w, ht);
+            bool ok = k == 0 ? toolbarMode() != TOOLBAR_HIDDEN && toolbarPose(pose, w, ht) : optionsPose(pose, w, ht);
             bool& armed = pokeArmed[h][k];
             if (!ok) {
                 armed = false;
@@ -1870,6 +1996,11 @@ public:
             float u = l.x / w + 0.5f, v = 0.5f - l.y / ht;
             if (u < 0 || u > 1 || v < 0 || v > 1) {
                 armed = false;  // only a press that starts in front of the panel counts
+                continue;
+            }
+            if (k == 0 && l.z < 0.10f && l.z > -0.03f) pokeNearToolbar = true;  // a fingertip close by shows it
+            if (k == 0 && !toolbarUsable(monoUs())) {
+                armed = false;
                 continue;
             }
             if (k == 0 && l.z < 0.06f && l.z > -0.03f) pokeHover = std::min(TB_COUNT - 1, (int)(u * TB_COUNT));
@@ -1925,7 +2056,7 @@ public:
             gp = pinchPoint(hand);
         } else {
             Vec3 o = hands[hand].aim.p, d = rotate(hands[hand].aim.q, Vec3(0, 0, -1));
-            grabDist = hitT > 0 ? hitT : std::max(kMinScreenDist, dot(tp.p - o, d));
+            grabDist = hitT > 0 ? hitT : std::max(minScreenDist(), dot(tp.p - o, d));
             gp = o + d * grabDist;
         }
         // offset in the frame the update uses, so the screen does not move when grabbed
@@ -1954,7 +2085,8 @@ public:
             body = "Connected to " + serverName + " (" + via + ")\nStarting the video stream...";
         } else {
             body = status.empty() ? "Starting..." : status;
-            body += "\n\n#Start MirRoarServer.exe on the PC: it is found automatically\n#(same Wi-Fi/LAN network, or USB cable)";
+            if (status.rfind("Pairing", 0) != 0)
+                body += "\n\n#Start MirRoarServer.exe on the PC: it is found automatically\n#(same Wi-Fi/LAN network, or USB cable)";
         }
         body +=
             "\n\nControllers: trigger = click, A/X = right click, thumbstick = scroll, grip = move\n"
@@ -2013,8 +2145,6 @@ public:
     };
     enum { ACT_CLOSE = 1000, ACT_RESET = 1001, ACT_TAB = 2000 };
     static constexpr int kOptW = 1400;
-    static constexpr float kOptPanelW = 1.0f;     // meters
-    static constexpr float kOptPanelGap = 0.40f;  // in front of the screen, towards the user
     bool optionsOpen = false;
     Swapchain optionsSwapchain;
     GLuint optionsTex = 0;
@@ -2060,7 +2190,7 @@ public:
             float xr = kOptW - pad, xm = xr - btn * 2 - valW;
             it.push_back({2, pad + 24, y, xm - 24, y + rowH, d.label});
             float by0 = y + (rowH - btn) / 2, by1 = by0 + btn;
-            if (!d.unit) {
+            if (isSwitch(i)) {
                 bool on = opt[i] >= 0.5f;
                 it.push_back({4, xm, by0, xr, by1, on ? "On" : "Off", i * 3 + 2, on});
             } else {
@@ -2082,10 +2212,13 @@ public:
         if (!optionsOpen || !placed || !optH) return false;
         int a = anyReady() ? anchorScreen() : -1;
         const Pose& base = a >= 0 ? screens[a].pose : homePose;
-        w = kOptPanelW;
+        // overlaid on the screen, just in front of it, sized to fit it (it follows the screen's size and distance)
+        float sw = a >= 0 ? screens[a].widthM : homeWidth;
+        float sh = a >= 0 ? screens[a].heightM() : panelHeightM();
+        float dist = std::max(0.3f, length(base.p - lastHead.p));
+        w = std::min(sw * 0.62f, sh * 0.96f * kOptW / optH);
         h = w * optH / kOptW;
-        pose = Pose(base.q, transformPoint(base, Vec3(0, 0, kOptPanelGap)));
-        bringNear(pose, 1.6f);  // a far screen: the panel stays within reach, same size
+        pose = Pose(base.q, transformPoint(base, Vec3(0, 0, std::min(0.05f, dist * 0.04f))));
         return true;
     }
 
@@ -2410,6 +2543,256 @@ public:
         }
     }
 
+    // ============================================================== hands
+    int handStyle() const { return (int)(opt[OPT_HAND_STYLE] + 0.5f); }  // 0 model, 1 real, 2 skeleton, 3 hidden
+    enum { HAND_MODEL, HAND_REAL, HAND_SKELETON, HAND_HIDDEN };
+
+    // Mutable meshes for the real-hands passthrough layer, created the first time they are needed.
+    // ------------------------------------------------------------ real hands (passthrough cameras)
+    void readCameraProps(int64_t now) {
+        if (now - camPropsUs < 1000000) return;
+        camPropsUs = now;
+        char v[PROP_VALUE_MAX] = {};
+        bool test = __system_property_get("debug.mirroar.camtest", v) > 0 && v[0] == '1';
+        if (test != camTest) {
+            camTest = test;
+            updatePassthroughState();
+        }
+    }
+    void retireCam(CamImage& c) {
+        if (c.image || c.egl != EGL_NO_IMAGE_KHR) camRetired.push_back({c.image, c.egl, frameIndex + 3});
+        c.image = nullptr;
+        c.egl = EGL_NO_IMAGE_KHR;
+    }
+    void flushCamRetired(bool all) {
+        for (auto it = camRetired.begin(); it != camRetired.end();) {
+            if (all || it->releaseAt <= frameIndex) {
+                if (it->egl != EGL_NO_IMAGE_KHR) p_eglDestroyImageKHR(eglDisplay, it->egl);
+                if (it->image) AImage_delete(it->image);
+                it = camRetired.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    void stopCameras() {
+        if (!ptCams.running() && camRetired.empty()) return;
+        glFinish();
+        for (auto& c : camImg) {
+            retireCam(c);
+            c.tsNs = 0;
+        }
+        flushCamRetired(true);
+        ptCams.stop();
+        LOGI("passthrough cameras stopped");
+    }
+    // Starts/stops the cameras and turns their newest images into textures.
+    void updateCameras(bool want, int64_t now) {
+        flushCamRetired(false);
+        if (!want) {
+            stopCameras();
+            return;
+        }
+        if (!ptCams.running()) {
+            if (camFailed || now < camRetryUs) return;
+            if (!hasCameraPermission()) {
+                if (!camPermAsked) {
+                    camPermAsked = true;
+                    LOGI("asking for the passthrough camera permission");
+                    requestCameraPermission();
+                }
+                camRetryUs = now + 1000000;
+                return;
+            }
+            if (!ptCams.start()) {
+                camFailed = true;
+                LOGW("passthrough cameras not available: hands drawn with the model look");
+                return;
+            }
+        }
+        if (ptCams.failed()) {
+            stopCameras();
+            camRetryUs = now + 3000000;
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            AImage* img = ptCams.acquire(i);
+            if (!img) continue;
+            AHardwareBuffer* hb = nullptr;
+            int64_t ts = 0;
+            AImage_getTimestamp(img, &ts);
+            if (AImage_getHardwareBuffer(img, &hb) != AMEDIA_OK || !hb) {
+                AImage_delete(img);
+                continue;
+            }
+            EGLClientBuffer cb = p_eglGetNativeClientBufferANDROID(hb);
+            const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+            EGLImageKHR eimg = p_eglCreateImageKHR(eglDisplay, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+            if (eimg == EGL_NO_IMAGE_KHR) {
+                AImage_delete(img);
+                continue;
+            }
+            CamImage& c = camImg[i];
+            retireCam(c);
+            c.image = img;
+            c.egl = eimg;
+            c.tsNs = ts;
+            if (!c.tex) {
+                glGenTextures(1, &c.tex);
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, c.tex);
+                glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, c.tex);
+            p_glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)eimg);
+        }
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    }
+    // Camera image time (CLOCK_MONOTONIC ns) -> XrTime; falls back to "a bit before display".
+    XrTime cameraTime(int64_t tsNs, XrTime display) {
+        XrTime t = 0;
+        if (xrConvertTimespecTimeToTimeKHR_) {
+            timespec ts;
+            ts.tv_sec = tsNs / 1000000000;
+            ts.tv_nsec = tsNs % 1000000000;
+            if (XR_FAILED(xrConvertTimespecTimeToTimeKHR_(instance, &ts, &t))) t = 0;
+        }
+        if (!t) t = tsNs;
+        if (t > display || display - t > 400000000) t = display - 45000000;  // not plausible
+        return t;
+    }
+    // Pose of each camera at the time of its image -> what the shader needs.
+    void prepareHandCameras(XrTime display) {
+        handCamCount = 0;
+        for (int i = 0; i < 2; ++i) {
+            handCams[i] = HandCamera();
+            const CamImage& c = camImg[i];
+            if (!c.tex || c.egl == EGL_NO_IMAGE_KHR || !ptCams.has(i)) continue;
+            XrSpaceLocation hl{XR_TYPE_SPACE_LOCATION};
+            XrTime t = cameraTime(c.tsNs, display);
+            if (XR_FAILED(xrLocateSpace(viewSpace, appSpace, t, &hl)) ||
+                !(hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+                continue;
+            Pose head(hl.pose);
+            const CameraCalib& k = ptCams.calib(i);
+            // lens pose: position in the head frame (x right, y up, z back); rotation from the head frame
+            // to the camera's optical frame (x right, y down, z forward)
+            Quat worldToCam = k.rot * conj(head.q);
+            HandCamera& hc = handCams[i];
+            hc.tex = c.tex;
+            hc.pos = transformPoint(head, k.trans);
+            Vec3 cx = rotate(worldToCam, Vec3(1, 0, 0)), cy = rotate(worldToCam, Vec3(0, 1, 0)),
+                 cz = rotate(worldToCam, Vec3(0, 0, 1));
+            const float m[9] = {cx.x, cx.y, cx.z, cy.x, cy.y, cy.z, cz.x, cz.y, cz.z};
+            memcpy(hc.rot, m, sizeof(m));
+            hc.fx = k.fx, hc.fy = k.fy, hc.cx = k.cx, hc.cy = k.cy;
+            ++handCamCount;
+        }
+    }
+    bool realHandsReady() const { return handCamCount > 0; }
+    bool handMeshOk[2] = {false, false};
+
+    // Skins the hand models and feeds the renderer; for real hands also the hand as it was when the
+    // camera image was taken, so the picture stays on the hand while it moves.
+    void updateHandVisuals(bool focused, XrTime display, int64_t now) {
+        readCameraProps(now);
+        int style = handStyle();
+        bool wantCams = focused && (style == HAND_REAL || camTest);
+        updateCameras(wantCams, now);
+        if (wantCams) prepareHandCameras(display);
+        else handCamCount = 0;
+        XrTime capTime = 0;
+        for (int i = 0; i < 2 && !capTime; ++i)
+            if (handCams[i].tex) capTime = cameraTime(camImg[i].tsNs, display);
+        auto allValid = [](const XrHandJointLocationEXT* j) {
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            for (int k = 0; k < XR_HAND_JOINT_COUNT_EXT; ++k)
+                if ((j[k].locationFlags & need) != need) return false;
+            return true;
+        };
+        for (int h = 0; h < 2; ++h) {
+            // a hand with any joint lost would be skinned into a mess: not drawn
+            handMeshOk[h] = focused && handTracked[h] && handModels[h].loaded() &&
+                            (style == HAND_MODEL || style == HAND_REAL) && allValid(joints[h]);
+            if (!handMeshOk[h]) continue;
+            handModels[h].skin(joints[h], handScale[h].currentOutput);
+            const HandModel& hm = handModels[h];
+            const float* cap = nullptr;
+            if (style == HAND_REAL && capTime && handTrackers[h]) {
+                XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+                li.baseSpace = appSpace;
+                li.time = capTime;
+                XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+                locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
+                locs.jointLocations = capJoints[h];
+                if (XR_SUCCEEDED(xrLocateHandJointsEXT_(handTrackers[h], &li, &locs)) && locs.isActive &&
+                    allValid(capJoints[h])) {
+                    hm.skinPositions(capJoints[h], handScale[h].currentOutput, capPos[h]);
+                    cap = capPos[h].data();
+                }
+            }
+            renderer.uploadHand(h, hm.interleaved().data(), (int)hm.vertexCount(), hm.indices().data(),
+                                (int)hm.indices().size(), cap);
+        }
+        // calibration view: the camera image on a big plane in front of the head, over passthrough
+        if (camTest && realHandsReady()) {
+            Vec3 f = rotate(lastHead.q, Vec3(0, 0, -1)), r = rotate(lastHead.q, Vec3(1, 0, 0)),
+                 u = rotate(lastHead.q, Vec3(0, 1, 0));
+            Vec3 c = lastHead.p + f * 2.0f;
+            const float hw = 1.6f;
+            Vec3 q[4] = {c - r * hw - u * hw, c + r * hw - u * hw, c + r * hw + u * hw, c - r * hw + u * hw};
+            float vb[24];
+            for (int k = 0; k < 4; ++k) {
+                vb[k * 6] = q[k].x, vb[k * 6 + 1] = q[k].y, vb[k * 6 + 2] = q[k].z;
+                vb[k * 6 + 3] = -f.x, vb[k * 6 + 4] = -f.y, vb[k * 6 + 5] = -f.z;
+            }
+            static const uint16_t idx[6] = {0, 1, 2, 2, 3, 0};
+            renderer.uploadHand(2, vb, 4, idx, 6);
+        }
+    }
+
+
+    // Hands (model or skeleton) and pointer rays for one eye.
+    void drawHandsAndRays(const Mat4& vp, const Vec3& eye, bool pt, int eyeIndex, bool overlay) {
+        if (sessionState != XR_SESSION_STATE_FOCUSED) return;
+        int style = handStyle();
+        // real hands: this eye's camera first, the other one where it does not see
+        HandCamera cams[2] = {handCams[eyeIndex], handCams[1 - eyeIndex]};
+        bool real = style == HAND_REAL && realHandsReady();
+        for (int h = 0; h < 2; ++h) {
+            HandInput& hd = hands[h];
+            if (handTracked[h]) {
+                bool model = (style == HAND_MODEL || style == HAND_REAL) && handModels[h].loaded();
+                if (model && !handMeshOk[h]) continue;  // joints lost this frame: nothing rather than a mess
+                if (model) {
+                    Vec3 wrist(joints[h][XR_HAND_JOINT_WRIST_EXT].pose.position);
+                    Vec3 knuckle(joints[h][XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT].pose.position);
+                    if (real) {
+                        // in passthrough the real hands are already there, unless they must cover the screens
+                        if (!pt || overlay) renderer.drawHand(h, vp, eye, wrist, normalize(knuckle - wrist), 1.0f, cams, 2);
+                    } else {
+                        renderer.drawHand(h, vp, eye, wrist, normalize(knuckle - wrist), 1.0f);
+                    }
+                } else if ((style == HAND_SKELETON || (style == HAND_MODEL && !handModels[h].loaded())) && !pt && hd.isHand) {
+                    drawHand(vp, eye, h);
+                }
+            }
+            if (!hd.aimValid) continue;
+            Vec3 o = hd.aim.p;
+            Vec3 d = rotate(hd.aim.q, Vec3(0, 0, -1));
+            bool isActive = h == activeHand;
+            Vec3 end = (isActive && hit.kind != HIT_NONE) ? hit.point : o + d * (isActive ? 1.5f : 0.4f);
+            const float colActive[3] = {0.35f, 0.65f, 1.0f};
+            const float colGrab[3] = {1.0f, 0.75f, 0.3f};
+            const float colIdle[3] = {0.8f, 0.8f, 0.85f};
+            const float* col = grabHand == h ? colGrab : (isActive ? colActive : colIdle);
+            float a0 = isActive ? 0.9f : 0.4f;
+            renderer.drawRay(vp, eye, o + d * 0.03f, end, hd.isHand ? 0.003f : 0.004f, col, a0, 0.15f);
+        }
+    }
+
     // ============================================================== frame
     void drawHand(const Mat4& vp, const Vec3& eye, int h) {
         static const int bones[][2] = {{1, 2},   {2, 3},   {3, 4},   {4, 5},   {1, 6},   {6, 7},   {7, 8},
@@ -2442,7 +2825,11 @@ public:
         XrCompositionLayerPassthroughFB reconL{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
         XrCompositionLayerPassthroughFB deskL{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
         XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerProjection projOver{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerProjectionView projViews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        // must live until xrEndFrame: projOver points at it
+        XrCompositionLayerProjectionView overViews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                          {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         XrCompositionLayerQuad quads[kMaxStreams + 3];
         XrCompositionLayerCylinderKHR cyls[kMaxStreams];
@@ -2508,18 +2895,43 @@ public:
             uint32_t vc = 0;
             xrLocateViews(session, &vli, &vs, 2, &vc, views);
 
-            bool pt = envMode == ENV_PASSTHROUGH && reconResumed;
+            bool pt = (envMode == ENV_PASSTHROUGH || camTest) && reconResumed;
             if (pt) {
                 reconL.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                 reconL.layerHandle = reconLayer;
                 layers.push_back((XrCompositionLayerBaseHeader*)&reconL);
             }
 
+            bool focused = sessionState == XR_SESSION_STATE_FOCUSED;
+            updateHandVisuals(focused, fs.predictedDisplayTime, now);
+            // hands and pointers in a layer of their own above screens and toolbar
+            bool overlay = focused && opt[OPT_HANDS_OVER] >= 0.5f && !overlayFailed;
+            if (overlay && !(overlaySwapchains[0].handle && overlaySwapchains[1].handle)) {
+                // both eyes or none: a half-made layer would make the runtime reject every frame
+                for (int i = 0; i < 2 && overlay; ++i)
+                    if (!overlaySwapchains[i].handle &&
+                        !createSwapchain(overlaySwapchains[i], eyeSwapchains[i].width, eyeSwapchains[i].height))
+                        overlay = false;
+                if (!overlay) {
+                    for (auto& sc : overlaySwapchains) destroySwapchain(sc);
+                    overlayFailed = true;  // hands are then drawn in the normal layer
+                    LOGW("overlay swapchains could not be created");
+                }
+            }
+
+            {
+                // hands are never drawn over the passthrough desk window (the real ones show there)
+                Pose dp = stageValid && stageSpace ? stageInApp * deskEffective() : deskEffective();
+                renderer.setDeskClip(deskResumed && !camTest, dp.p, rotate(dp.q, Vec3(1, 0, 0)), rotate(dp.q, Vec3(0, 0, 1)),
+                                     deskW * 0.5f, deskD * 0.5f);
+            }
             for (int i = 0; i < 2; ++i) {
                 Swapchain& sc = eyeSwapchains[i];
                 beginSwapchain(sc);
+                renderer.attachDepth(sc.width, sc.height);
                 glClearColor(0, 0, 0, 0);
-                glClear(GL_COLOR_BUFFER_BIT);
+                glClearDepthf(1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 Pose eyePose(views[i].pose);
                 Mat4 vp = mul(projectionFromFov(views[i].fov, 0.05f, 100.0f), invertRigid(poseToMatrix(eyePose)));
                 if (!pt) renderer.drawEnvironment(envMode, vp, eyePose.p, floorY, (now - startUs) / 1e6f);
@@ -2562,29 +2974,43 @@ public:
                     }
                 }
 
-                if (sessionState == XR_SESSION_STATE_FOCUSED) {
-                    for (int h = 0; h < 2; ++h) {
-                        HandInput& hd = hands[h];
-                        if (hd.isHand && !pt && handTracked[h]) drawHand(vp, eyePose.p, h);
-                        if (!hd.aimValid) continue;
-                        Vec3 o = hd.aim.p;
-                        Vec3 d = rotate(hd.aim.q, Vec3(0, 0, -1));
-                        bool isActive = h == activeHand;
-                        Vec3 end = (isActive && hit.kind != HIT_NONE) ? hit.point : o + d * (isActive ? 1.5f : 0.4f);
-                        const float colActive[3] = {0.35f, 0.65f, 1.0f};
-                        const float colGrab[3] = {1.0f, 0.75f, 0.3f};
-                        const float colIdle[3] = {0.8f, 0.8f, 0.85f};
-                        const float* col = grabHand == h ? colGrab : (isActive ? colActive : colIdle);
-                        float a0 = isActive ? 0.9f : 0.4f;
-                        renderer.drawRay(vp, eyePose.p, o + d * 0.03f, end, hd.isHand ? 0.003f : 0.004f, col, a0, 0.15f);
-                    }
+                if (camTest && realHandsReady()) {
+                    HandCamera cams[2] = {handCams[i], handCams[1 - i]};
+                    Vec3 fwd = rotate(lastHead.q, Vec3(0, 0, -1));
+                    renderer.drawHand(2, vp, eyePose.p, eyePose.p - fwd * 50.0f, fwd, 0.55f, cams, 2);
                 }
+                if (!overlay) drawHandsAndRays(vp, eyePose.p, pt, i, false);
                 endSwapchain(sc);
 
                 projViews[i].pose = views[i].pose;
                 projViews[i].fov = views[i].fov;
                 projViews[i].subImage.swapchain = sc.handle;
                 projViews[i].subImage.imageRect = {{0, 0}, {sc.width, sc.height}};
+            }
+            if (overlay) {
+                for (int i = 0; i < 2 && overlay; ++i) {
+                    Swapchain& sc = overlaySwapchains[i];
+                    if (!beginSwapchain(sc)) {
+                        overlay = false;  // never submit the layer with an eye missing
+                        break;
+                    }
+                    renderer.attachDepth(sc.width, sc.height);
+                    glClearColor(0, 0, 0, 0);
+                    glClearDepthf(1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    Pose eyePose(views[i].pose);
+                    Mat4 vp = mul(projectionFromFov(views[i].fov, 0.05f, 100.0f), invertRigid(poseToMatrix(eyePose)));
+                    drawHandsAndRays(vp, eyePose.p, pt, i, true);
+                    endSwapchain(sc);
+                    overViews[i].pose = views[i].pose;
+                    overViews[i].fov = views[i].fov;
+                    overViews[i].subImage.swapchain = sc.handle;
+                    overViews[i].subImage.imageRect = {{0, 0}, {sc.width, sc.height}};
+                }
+                projOver.space = appSpace;
+                projOver.viewCount = 2;
+                projOver.views = overViews;
+                projOver.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;  // premultiplied
             }
             proj.space = appSpace;
             proj.viewCount = 2;
@@ -2645,9 +3071,10 @@ public:
                 }
                 Pose tp;
                 float tw, th;
-                if (toolbarTex && toolbarPose(tp, tw, th)) addQuad(toolbarSwapchain, tp, tw, th, true);
+                if (toolbarTex && toolbarShown && toolbarPose(tp, tw, th)) addQuad(toolbarSwapchain, tp, tw, th, true);
                 if (optionsTex && optionsPose(tp, tw, th)) addQuad(optionsSwapchain, tp, tw, th, true);
             }
+            if (overlay) layers.push_back((XrCompositionLayerBaseHeader*)&projOver);
         }
 
         XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
@@ -2655,7 +3082,14 @@ public:
         fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         fei.layerCount = (uint32_t)layers.size();
         fei.layers = layers.data();
-        xrEndFrame(session, &fei);
+        XrResult er = xrEndFrame(session, &fei);
+        if (XR_FAILED(er)) {
+            static int64_t lastWarn = 0;
+            if (now - lastWarn > 2000000) {
+                lastWarn = now;
+                LOGW("xrEndFrame failed: %d (%u layers)", (int)er, fei.layerCount);
+            }
+        }
 
         if (settingsDirty && now - lastSettingsSave > 2000000 && grabHand < 0) saveSettings();
     }

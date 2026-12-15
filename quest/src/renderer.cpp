@@ -116,6 +116,88 @@ out vec4 oColor;
 void main() { oColor = vec4(uColor.rgb, uColor.a * vAlpha); }
 )";
 
+// Hand model: in linear space; the swapchains are sRGB.
+// aCap: the same vertex where the hand was when the camera image was taken (real-hands style).
+static const char* kHandVS = R"(#version 300 es
+uniform mat4 uVP;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCap;
+out vec3 vPos;
+out vec3 vNrm;
+out vec3 vCap;
+void main() { vPos = aPos; vNrm = aNrm; vCap = aCap; gl_Position = uVP * vec4(aPos, 1.0); }
+)";
+
+static const char* kHandFS = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform vec3 uEye;
+uniform vec3 uWrist;
+uniform vec3 uFwd;
+uniform float uAlpha;
+uniform int uCamN;                 // 0 = model look, 1-2 = cameras to paint the real hand from
+uniform samplerExternalOES uCam0;
+uniform samplerExternalOES uCam1;
+uniform mat3 uCamR0, uCamR1;       // world -> camera (x right, y down, z forward)
+uniform vec3 uCamP0, uCamP1;       // camera positions
+uniform vec4 uCamK0, uCamK1;       // fx fy cx cy, normalized
+uniform vec4 uDeskC;               // desk window center, w = on
+uniform vec3 uDeskX, uDeskZ, uDeskN;
+uniform vec2 uDeskHalf;
+in vec3 vPos;
+in vec3 vNrm;
+in vec3 vCap;
+out vec4 oColor;
+// Returns how well the camera sees the point: 1 inside its image, fading to 0 at the border.
+float project(mat3 R, vec3 P, vec4 K, out vec2 uv) {
+    vec3 c = R * (vCap - P);
+    uv = vec2(0.5);
+    if (c.z < 0.05) return 0.0;
+    uv = vec2(K.x * c.x / c.z + K.z, K.y * c.y / c.z + K.w);
+    vec2 b = min(uv, 1.0 - uv);
+    return smoothstep(0.0, 0.07, min(b.x, b.y));
+}
+void main() {
+    // never over the passthrough desk window: the real hands are already visible there
+    if (uDeskC.w > 0.5) {
+        vec3 d = vPos - uEye;
+        float den = dot(uDeskN, d);
+        if (abs(den) > 1e-6) {
+            float t = dot(uDeskN, uDeskC.xyz - uEye) / den;
+            vec3 h = uEye + d * t - uDeskC.xyz;
+            if (t > 0.0 && abs(dot(h, uDeskX)) < uDeskHalf.x && abs(dot(h, uDeskZ)) < uDeskHalf.y) discard;
+        }
+    }
+    vec3 n = normalize(vNrm);
+    vec3 v = normalize(uEye - vPos);
+    float facing = clamp(abs(dot(n, v)), 0.0, 1.0);
+    float rim = pow(1.0 - facing, 2.2);
+    float along = dot(vPos - uWrist, uFwd);          // meters from the wrist towards the fingers
+    float fade = smoothstep(-0.03, 0.04, along);     // the forearm fades away
+    vec3 fill = vec3(0.30, 0.33, 0.40), edgeC = vec3(0.92, 0.95, 1.0);
+    vec3 mcol = mix(fill, edgeC, rim);
+    float ma = mix(0.32, 0.95, rim);
+    if (uCamN > 0) {
+        // the camera that sees the point best; where none does (outside their field of view) the
+        // model look takes over gradually
+        vec2 uv0, uv1;
+        float w0 = project(uCamR0, uCamP0, uCamK0, uv0);
+        float w1 = uCamN > 1 ? project(uCamR1, uCamP1, uCamK1, uv1) : 0.0;
+        vec3 ccol = vec3(0.0);
+        float w = 0.0;
+        if (w0 > 0.0) ccol += texture(uCam0, uv0).rgb * w0;
+        if (w1 > 0.0 && w0 < 1.0) ccol += texture(uCam1, uv1).rgb * w1 * (1.0 - w0);
+        w = w0 + w1 * (1.0 - w0);
+        if (w > 0.0) ccol = pow(ccol / w, vec3(2.2));  // camera image is gamma encoded
+        float ca = 1.0 - smoothstep(0.80, 0.98, 1.0 - facing);  // soft silhouette
+        mcol = mix(mcol, ccol, w);
+        ma = mix(ma, ca, w);
+    }
+    oColor = vec4(mcol, ma * fade * uAlpha);
+}
+)";
+
 static GLuint compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, nullptr);
@@ -153,6 +235,19 @@ bool Renderer::init() {
     progTex_ = link(kQuadVS, kTexFS);
     progEnv_ = link(kEnvVS, kEnvFS);
     progRay_ = link(kRayVS, kRayFS);
+    progHand_ = link(kHandVS, kHandFS);
+    uHandVP_ = glGetUniformLocation(progHand_, "uVP");
+    uHandEye_ = glGetUniformLocation(progHand_, "uEye");
+    uHandWrist_ = glGetUniformLocation(progHand_, "uWrist");
+    uHandFwd_ = glGetUniformLocation(progHand_, "uFwd");
+    uHandAlpha_ = glGetUniformLocation(progHand_, "uAlpha");
+    for (const char* n : {"uCamN", "uCam0", "uCam1", "uCamR0", "uCamR1", "uCamP0", "uCamP1", "uCamK0", "uCamK1",
+                          "uDeskC", "uDeskX", "uDeskZ", "uDeskN", "uDeskHalf"})
+        uHandU_[n] = glGetUniformLocation(progHand_, n);
+    glUseProgram(progHand_);
+    glUniform1i(uHandU_["uCam0"], 0);
+    glUniform1i(uHandU_["uCam1"], 1);
+    glUseProgram(0);
     uVideoScale_ = glGetUniformLocation(progVideo_, "uScale");
     uTexRect_ = glGetUniformLocation(progTex_, "uRect");
     uEnvInvVP_ = glGetUniformLocation(progEnv_, "uInvVP");
@@ -316,4 +411,110 @@ GLuint Renderer::createTexture2D(int w, int h, const void* rgba, bool srgb) {
 void Renderer::updateTexture2D(GLuint tex, int w, int h, const void* rgba) {
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
+void Renderer::attachDepth(int w, int h) {
+    long long key = ((long long)w << 32) | (unsigned)h;
+    GLuint& rb = depthRbs_[key];
+    if (!rb) {
+        glGenRenderbuffers(1, &rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    }
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+}
+
+void Renderer::uploadHand(int slot, const float* posNrm, int vertexCount, const uint16_t* idx, int indexCount,
+                          const float* capture) {
+    if (slot < 0 || slot >= kHandSlots) return;
+    if (!handVao_[slot]) {
+        glGenVertexArrays(1, &handVao_[slot]);
+        glGenBuffers(1, &handVbo_[slot]);
+        glGenBuffers(1, &handCapVbo_[slot]);
+        glGenBuffers(1, &handIbo_[slot]);
+    }
+    glBindVertexArray(handVao_[slot]);
+    glBindBuffer(GL_ARRAY_BUFFER, handVbo_[slot]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 6 * vertexCount, posNrm, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (void*)12);
+    if (capture) {
+        glBindBuffer(GL_ARRAY_BUFFER, handCapVbo_[slot]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 3 * vertexCount, capture, GL_STREAM_DRAW);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    } else {
+        // the capture position is the current one
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, handIbo_[slot]);
+    if (handIndexCount_[slot] != indexCount) {
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(uint16_t) * indexCount, idx, GL_STATIC_DRAW);
+        handIndexCount_[slot] = indexCount;
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+void Renderer::setDeskClip(bool on, const Vec3& center, const Vec3& axisX, const Vec3& axisZ, float halfW,
+                           float halfD) {
+    deskClipOn_ = on;
+    deskC_ = center;
+    deskX_ = axisX;
+    deskZ_ = axisZ;
+    deskHalfW_ = halfW;
+    deskHalfD_ = halfD;
+}
+
+void Renderer::drawHand(int slot, const Mat4& viewProj, const Vec3& eye, const Vec3& wrist, const Vec3& fwd, float alpha,
+                        const HandCamera* cams, int camCount) {
+    if (slot < 0 || slot >= kHandSlots || !handVao_[slot] || !handIndexCount_[slot]) return;
+    glUseProgram(progHand_);
+    glUniformMatrix4fv(uHandVP_, 1, GL_FALSE, viewProj.m);
+    glUniform3f(uHandEye_, eye.x, eye.y, eye.z);
+    glUniform3f(uHandWrist_, wrist.x, wrist.y, wrist.z);
+    glUniform3f(uHandFwd_, fwd.x, fwd.y, fwd.z);
+    glUniform1f(uHandAlpha_, alpha);
+    int n = 0;
+    for (int i = 0; cams && i < camCount && i < 2; ++i) {
+        const HandCamera& c = cams[i];
+        if (!c.tex) continue;
+        const char* r = n ? "uCamR1" : "uCamR0";
+        glUniformMatrix3fv(uHandU_[r], 1, GL_FALSE, c.rot);
+        glUniform3f(uHandU_[n ? "uCamP1" : "uCamP0"], c.pos.x, c.pos.y, c.pos.z);
+        glUniform4f(uHandU_[n ? "uCamK1" : "uCamK0"], c.fx, c.fy, c.cx, c.cy);
+        glActiveTexture(GL_TEXTURE0 + n);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, c.tex);
+        ++n;
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(uHandU_["uCamN"], n);
+    Vec3 dn = normalize(cross(deskZ_, deskX_));
+    glUniform4f(uHandU_["uDeskC"], deskC_.x, deskC_.y, deskC_.z, deskClipOn_ ? 1.0f : 0.0f);
+    glUniform3f(uHandU_["uDeskX"], deskX_.x, deskX_.y, deskX_.z);
+    glUniform3f(uHandU_["uDeskZ"], deskZ_.x, deskZ_.y, deskZ_.z);
+    glUniform3f(uHandU_["uDeskN"], dn.x, dn.y, dn.z);
+    glUniform2f(uHandU_["uDeskHalf"], deskHalfW_, deskHalfD_);
+    glBindVertexArray(handVao_[slot]);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    // depth only first, then the nearest surface blended: no inner faces showing through
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawElements(GL_TRIANGLES, handIndexCount_[slot], GL_UNSIGNED_SHORT, 0);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LEQUAL);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawElements(GL_TRIANGLES, handIndexCount_[slot], GL_UNSIGNED_SHORT, 0);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_DEPTH_TEST);
+    glBindVertexArray(0);
 }

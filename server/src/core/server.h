@@ -10,6 +10,7 @@
 #include <vector>
 #include "config.h"
 #include "net.h"
+#include "pairing.h"
 #include "session.h"
 #include "stats.h"
 
@@ -24,6 +25,8 @@ public:
     void selectMonitors(uint32_t mask);         // live selection on the connected headset
     void disconnectClient();
     void setHeadsetOptions(const float* v);     // pushed to the connected headset, which stores them
+    PairingStore& pairing() { return pairing_; } // paired headsets, pending pairing requests
+    void forgetHeadset(const std::string& keyHex);  // removes it and disconnects it if connected
 
     struct Status {
         bool listening = false;
@@ -48,6 +51,8 @@ private:
     void discoveryLoop();
     void adbLoop();
     void statsLoop();
+    void promote(Session* s);  // a pending session was authenticated: it becomes the connected headset
+    void reapPending();
 
     std::mutex m_;
     ServerConfig cfg_;
@@ -55,7 +60,9 @@ private:
     socket_t listen_ = kInvalidSocket;
     std::string listenError_;
     std::thread accept_, discovery_, adb_, statsT_;
-    std::unique_ptr<Session> session_;
+    std::unique_ptr<Session> session_;                 // the connected (trusted) headset
+    std::vector<std::unique_ptr<Session>> pending_;    // connections still in handshake / pairing
+    PairingStore pairing_;
     StatsCollector stats_;
 
     std::mutex usbM_;

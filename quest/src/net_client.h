@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 #include "../../common/protocol.h"
+#include "../../common/secure_channel.h"
 
 class NetClient {
 public:
@@ -28,7 +29,8 @@ public:
 
     explicit NetClient(Handler* h) : handler_(h) {}
     ~NetClient() { stop(); }
-    void start(const mirroar::CHello& hello);
+    // dir: private app storage for the headset identity key and the PCs it has paired with.
+    void start(const mirroar::CHello& hello, const std::string& dir);
     void setMonitorMask(uint32_t mask) { hello_.monitorMask = mask; }  // used for the next connection
     void stop();
 
@@ -39,12 +41,27 @@ public:
     // Converts a server timestamp (server clock, us) to the local monoUs() clock.
     int64_t serverToLocalUs(int64_t serverUs) const { return serverUs - clockOffsetUs_; }
     bool clockSynced() const { return clockSynced_; }
+    // Pairing with a PC this headset does not know: the code is shown and the user confirms it here too
+    // (trigger or pinch), so a rogue PC on the network can't get the headset's input just by saying "allowed".
+    // Also used after the PC disconnected the headset on purpose: it reconnects only when the user asks.
+    bool waitingForUser() const { return pairingPrompt_; }
+    void userConfirmed() { pairConfirmed_ = true; }
 
 private:
     void run();
     bool session(int fd, const std::string& via);
     void setStatus(const std::string& s);
+    bool handshake(int fd, mirroar::SHello& sh, mirroar::SessionKeys& keys);
+    bool recvMsg(int fd, mirroar::MsgHeader& h, std::vector<uint8_t>& buf);
+    void loadKeys();
+    bool serverTrusted(const uint8_t key[32], const char* name = nullptr, bool* nameClash = nullptr);
+    void trustServer(const uint8_t key[32], const char* name);
 
+    std::string dir_;
+    std::atomic<bool> pairingPrompt_{false}, pairConfirmed_{false};
+    mirroar::KeyPair identity_{};
+    mirroar::CipherState tx_, rx_;
+    std::vector<uint8_t> sendBuf_;
     Handler* handler_;
     mirroar::CHello hello_{};
     std::thread thread_;

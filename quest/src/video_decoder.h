@@ -1,4 +1,4 @@
-// MirRoar Quest client - hardware H.264 decoding (AMediaCodec) into an AImageReader (GPU-sampleable buffers).
+// MirRoar Quest client - hardware H.264 / HEVC / AV1 decoding (AMediaCodec) into an AImageReader (GPU-sampleable buffers).
 #pragma once
 #include <android/hardware_buffer.h>
 #include <media/NdkImageReader.h>
@@ -22,7 +22,10 @@ class VideoDecoder {
 public:
     ~VideoDecoder() { reset(); }
     // Network thread. Returns false when the decoder needs a keyframe to (re)start.
-    bool submit(const uint8_t* data, size_t len, uint64_t tsUs, bool key, int width, int height);
+    // codec: mirroar::VideoCodec.
+    bool submit(const uint8_t* data, size_t len, uint64_t tsUs, bool key, int width, int height, int codec);
+    // Bit mask of the codecs this headset can decode in hardware.
+    static uint32_t supportedCodecs();
     void reset();
 
     // Render thread: newest decoded frame, false if nothing new since the last call.
@@ -37,7 +40,7 @@ public:
     int64_t decodedAt(int64_t ptsUs);
 
 private:
-    bool create(const uint8_t* data, size_t len, int width, int height);
+    bool create(const uint8_t* data, size_t len, int width, int height, int codec);
     void outputLoop();
 
     std::mutex m_;
@@ -45,7 +48,7 @@ private:
     AImageReader* reader_ = nullptr;
     std::thread outThread_;
     std::atomic<bool> running_{false};
-    int width_ = 0, height_ = 0;
+    int width_ = 0, height_ = 0, codecId_ = -1;
     bool waitKey_ = true;
     std::mutex timesM_;
     struct DecTime {

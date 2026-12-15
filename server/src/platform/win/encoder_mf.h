@@ -1,4 +1,4 @@
-// MirRoar server - H.264 encoder on top of Media Foundation (hardware MFT preferred, software fallback).
+// MirRoar server - H.264 / HEVC / AV1 encoder on top of Media Foundation (hardware MFT preferred, software fallback).
 #pragma once
 #include <mfapi.h>
 #include <mfidl.h>
@@ -20,7 +20,7 @@ class MfEncoder : public VideoEncoder {
 public:
     ~MfEncoder() override { shutdown(); }
 
-    bool init(int width, int height, int fps, int bitrateKbps, const std::string& hint, Callback cb) override;
+    bool init(int width, int height, int fps, int bitrateKbps, const std::string& hint, int codec, Callback cb) override;
     void shutdown() override;
     // Submits one packed NV12 frame (width*height*3/2). Returns false if the encoder could not accept it.
     bool encode(const uint8_t* nv12, int64_t timestampUs, bool forceKey) override;
@@ -46,5 +46,5 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     int needInput_ = 0;
-    std::vector<uint8_t> seqHeader_;  // SPS/PPS from the output media type
+    std::vector<uint8_t> seqHeader_;  // parameter sets (SPS/PPS, VPS/SPS/PPS or AV1 sequence header)
 };

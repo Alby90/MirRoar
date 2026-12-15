@@ -2,6 +2,7 @@
 // interfaces; each OS provides an implementation (platform/win today, platform/linux later).
 #pragma once
 #include <stdint.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -28,6 +29,16 @@ std::vector<NetIface> listIPv4Interfaces();
 // Runs a command line without showing a window and returns its stdout+stderr.
 std::string runProcess(const std::string& cmdline);
 std::string findAdb(const std::string& configured);
+// Like runProcess, but hands the output over as it arrives and kills the process when `cancel`
+// becomes true. Returns the exit code (-1 if it could not start or was cancelled).
+int runProcessStream(const std::string& cmdline, const std::function<void(const std::string&)>& onOutput,
+                     const std::atomic<bool>& cancel);
+
+// ------------------------------------------------------------------ file dialogs (blocking, any thread)
+std::vector<std::string> pickFiles(const std::string& title);  // empty if cancelled
+std::string pickFolder(const std::string& title, const std::string& start);
+std::string downloadsFolder();
+void openInFileManager(const std::string& path);
 
 // False if another server instance is already running for this user.
 bool acquireSingleInstance();
@@ -43,6 +54,23 @@ struct MonitorDesc {
     std::string name, adapter;
 };
 std::vector<MonitorDesc> listMonitors();
+
+// ------------------------------------------------------------------ virtual monitors (Virtual Display Driver)
+struct VirtualDisplayInfo {
+    bool installed = false;  // driver or its settings found
+    bool running = false;    // driver loaded and answering (device enabled)
+    int count = 0;           // monitors configured in the driver settings
+    struct Mode {
+        int width, height, hz;
+    };
+    std::vector<Mode> active;  // virtual monitors currently on the desktop
+    std::string settingsPath;
+};
+VirtualDisplayInfo queryVirtualDisplays();
+// Blocking (a few seconds): sets the number of virtual monitors and, if width > 0, their resolution.
+bool setVirtualDisplays(int count, int width, int height, int hz, std::string& err);
+// Enables/disables the driver device (asks for administrator rights). Disabled = no virtual monitors.
+bool enableVirtualDisplayDriver(bool on, std::string& err);
 
 struct CursorUpdate {
     bool posChanged = false;
@@ -72,7 +100,7 @@ std::unique_ptr<ScreenCapture> createScreenCapture();
 
 // ------------------------------------------------------------------ video encoder
 struct EncodedPacket {
-    std::vector<uint8_t> data;  // Annex-B H.264
+    std::vector<uint8_t> data;  // Annex-B H.264/HEVC, or AV1 OBUs
     bool key = false;
     int64_t timestampUs = 0;    // the timestamp given to encode()
     int64_t outputUs = 0;       // nowUs() when the bitstream came out
@@ -82,16 +110,21 @@ class VideoEncoder {
 public:
     using Callback = std::function<void(EncodedPacket&&)>;
     virtual ~VideoEncoder() = default;
-    virtual bool init(int width, int height, int fps, int bitrateKbps, const std::string& hint, Callback cb) = 0;
+    // codec: mirroar::VideoCodec. Fails if no encoder for that codec works (the caller falls back to H.264).
+    virtual bool init(int width, int height, int fps, int bitrateKbps, const std::string& hint, int codec, Callback cb) = 0;
     virtual void shutdown() = 0;
     // Submits one packed NV12 frame. Returns false if the encoder could not take it now.
     virtual bool encode(const uint8_t* nv12, int64_t timestampUs, bool forceKey) = 0;
 
     std::string name;
     bool hardware = false;
+    int codec = 0;
 };
 std::unique_ptr<VideoEncoder> createVideoEncoder();
-std::vector<std::string> listVideoEncoders();
+// Encoder names for a codec (-1 = every codec, without duplicates).
+std::vector<std::string> listVideoEncoders(int codec = -1);
+// True if at least one hardware encoder exists for the codec (software H.264 always exists).
+bool hasHardwareEncoder(int codec);
 
 // ------------------------------------------------------------------ input injection
 class InputInjector {

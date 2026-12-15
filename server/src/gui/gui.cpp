@@ -3,11 +3,17 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstring>
 #include <vector>
 
+#include "../../../common/protocol.h"
 #include "../core/log.h"
+#include "device_tab.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -121,6 +127,7 @@ struct Gui {
     Server::Status st;
     int64_t lastStatus = 0;
     std::vector<std::string> encoders;
+    bool hevcHw = false, av1Hw = false;
     bool autostart = false;
     bool visible = true;
     bool quit = false;
@@ -131,8 +138,23 @@ struct Gui {
     uint64_t lastLogVersion = 0;
     char nameBuf[64] = {};
     float opts[mirroar::OPT_COUNT] = {};  // headset options being shown/edited
+    DeviceTab devices;
+    bool showFilesTab = false;  // files were dropped: bring the files tab forward
+    uint64_t lastPairShown = 0;  // newest pairing request already brought to the user's attention
+
+    // virtual monitors
+    VirtualDisplayInfo vdd;
+    int64_t lastVddQuery = 0;
+    std::thread vddJob;
+    std::atomic<bool> vddBusy{false};
+    std::mutex vddM;
+    std::string vddResult;
+    bool vddResultOk = true;
 
     explicit Gui(Server& s) : server(s) {}
+    ~Gui() {
+        if (vddJob.joinable()) vddJob.join();
+    }
 
     void commit() {
         if (cfg != server.config()) {
@@ -252,6 +274,41 @@ struct Gui {
             ImGui::EndCombo();
         }
 
+        {
+            struct CodecItem {
+                const char* id;
+                const char* label;
+                bool hw;
+            };
+            const CodecItem items[] = {
+                {"auto", "Automatic (HEVC when possible)", true},
+                {"h264", "H.264", true},
+                {"hevc", "HEVC (H.265): sharper text at the same bitrate", hevcHw},
+                {"av1", "AV1: best quality, needs a recent GPU", av1Hw},
+            };
+            const char* cur = items[0].label;
+            for (auto& it : items)
+                if (cfg.codec == it.id) cur = it.label;
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##codec", (std::string("Codec: ") + cur).c_str())) {
+                for (auto& it : items) {
+                    std::string l = it.label;
+                    if (!it.hw) l += "  (no hardware encoder on this PC)";
+                    if (ImGui::Selectable(l.c_str(), cfg.codec == it.id)) {
+                        cfg.codec = it.id;
+                        commit();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if ((cfg.codec == "hevc" && !hevcHw) || (cfg.codec == "av1" && !av1Hw))
+                ImGui::TextColored(kWarn, "Not available on this PC: H.264 is used instead");
+            else
+                ImGui::TextDisabled("Falls back to H.264 if the headset or the PC can't use it");
+        }
+
+        virtualMonitorsSection();
+
         ImGui::SeparatorText("Audio and USB cable");
         if (ImGui::Checkbox("Stream the PC audio", &cfg.audio)) commit();
         if (ImGui::Checkbox("USB cable link (adb)", &cfg.adb)) commit();
@@ -265,6 +322,7 @@ struct Gui {
         }
 
         optionsSection();
+        pairedSection();
 
         ImGui::SeparatorText("General");
         ImGui::SetNextItemWidth(-1);
@@ -285,6 +343,109 @@ struct Gui {
     }
 
     // Headset options: stored in the headset; shown and edited here while it is connected.
+    void runVddJob(std::function<bool(std::string&)> fn) {
+        if (vddBusy) return;
+        if (vddJob.joinable()) vddJob.join();
+        vddBusy = true;
+        {
+            std::lock_guard<std::mutex> lk(vddM);
+            vddResult = "Working...";
+            vddResultOk = true;
+        }
+        vddJob = std::thread([this, fn] {
+            std::string err;
+            bool ok = fn(err);
+            {
+                std::lock_guard<std::mutex> lk(vddM);
+                vddResultOk = ok;
+                vddResult = ok ? (err.empty() ? std::string("Done") : "Done, but: " + err) : err;
+            }
+            lastVddQuery = 0;
+            vddBusy = false;
+        });
+    }
+
+    void virtualMonitorsSection() {
+        ImGui::SeparatorText("Virtual monitors");
+        int64_t now = nowUs();
+        if (!vddBusy && now - lastVddQuery > 2000000) {
+            vdd = queryVirtualDisplays();
+            lastVddQuery = now;
+        }
+        if (!vdd.installed) {
+            ImGui::TextWrapped(
+                "Extra screens that exist only in the headset (also on a laptop with the lid closed). "
+                "They need the free Virtual Display Driver.");
+            if (ImGui::Button("Download the Virtual Display Driver"))
+                openInFileManager("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases");
+            ImGui::SameLine();
+            ImGui::TextDisabled("detected automatically once installed");
+            return;
+        }
+        if (!vdd.running) {
+            ImGui::TextColored(kWarn, "Driver installed but disabled: no virtual monitors");
+            ImGui::BeginDisabled(vddBusy);
+            if (ImGui::Button("Enable (asks for admin rights)"))
+                runVddJob([](std::string& e) { return enableVirtualDisplayDriver(true, e); });
+            ImGui::EndDisabled();
+        } else {
+            if (vdd.active.empty()) {
+                ImGui::TextDisabled("Driver running, no virtual monitor on the desktop");
+            } else {
+                std::string s = std::to_string(vdd.active.size()) + " virtual monitor" +
+                                (vdd.active.size() > 1 ? "s" : "") + ":";
+                for (auto& m : vdd.active)
+                    s += " " + std::to_string(m.width) + "x" + std::to_string(m.height) + "@" + std::to_string(m.hz);
+                ImGui::TextColored(kGood, "%s", s.c_str());
+            }
+            static const int kRes[][2] = {{1920, 1080}, {2560, 1440}, {2560, 1600}, {3440, 1440}, {3840, 2160}};
+            static const int kHz[] = {60, 72, 90, 120};
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.3f);
+            ImGui::SliderInt("##vddcount", &cfg.vddCount, 1, 4, "%d monitor(s)");
+            if (ImGui::IsItemDeactivatedAfterEdit()) commit();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
+            std::string resLabel = std::to_string(cfg.vddWidth) + " x " + std::to_string(cfg.vddHeight);
+            if (ImGui::BeginCombo("##vddres", resLabel.c_str())) {
+                for (auto& r : kRes) {
+                    std::string l = std::to_string(r[0]) + " x " + std::to_string(r[1]);
+                    if (ImGui::Selectable(l.c_str(), r[0] == cfg.vddWidth && r[1] == cfg.vddHeight)) {
+                        cfg.vddWidth = r[0];
+                        cfg.vddHeight = r[1];
+                        commit();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##vddhz", (std::to_string(cfg.vddHz) + " Hz").c_str())) {
+                for (int hz : kHz)
+                    if (ImGui::Selectable((std::to_string(hz) + " Hz").c_str(), hz == cfg.vddHz)) {
+                        cfg.vddHz = hz;
+                        commit();
+                    }
+                ImGui::EndCombo();
+            }
+            ImGui::BeginDisabled(vddBusy);
+            if (ImGui::Button("Apply")) {
+                int n = cfg.vddCount, w = cfg.vddWidth, h = cfg.vddHeight, hz = cfg.vddHz;
+                runVddJob([=](std::string& e) { return setVirtualDisplays(n, w, h, hz, e); });
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Turn off (admin)"))
+                runVddJob([](std::string& e) { return enableVirtualDisplayDriver(false, e); });
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Disables the driver: the virtual monitors disappear until you enable it again");
+        }
+        std::lock_guard<std::mutex> lk(vddM);
+        if (!vddResult.empty()) {
+            if (vddResultOk) ImGui::TextDisabled("%s", vddResult.c_str());
+            else ImGui::TextColored(kWarn, "%s", vddResult.c_str());
+        }
+    }
+
     void optionsSection() {
         using namespace mirroar;
         ImGui::SeparatorText("Headset options");
@@ -303,7 +464,19 @@ struct Gui {
             }
             if (!open) continue;
             ImGui::PushID(i);
-            if (!d.unit) {
+            if (d.choices) {
+                int cur = (int)(opts[i] + 0.5f);
+                ImGui::SetNextItemWidth(-1);
+                std::string preview = std::string(d.label) + ": " + optionChoice(i, cur);
+                if (ImGui::BeginCombo("##c", preview.c_str())) {
+                    for (int k = 0; k <= (int)d.max; ++k)
+                        if (ImGui::Selectable(optionChoice(i, k).c_str(), k == cur)) {
+                            opts[i] = (float)k;
+                            server.setHeadsetOptions(opts);
+                        }
+                    ImGui::EndCombo();
+                }
+            } else if (!d.unit) {
                 bool on = opts[i] >= 0.5f;
                 if (ImGui::Checkbox(d.label, &on)) {
                     opts[i] = on ? 1.0f : 0.0f;
@@ -522,12 +695,82 @@ struct Gui {
             leftPanel();
             ImGui::EndChild();
             ImGui::TableNextColumn();
-            ImGui::BeginChild("rightc", ImVec2(0, ImGui::GetContentRegionAvail().y), ImGuiChildFlags_None);
-            rightPanel();
-            ImGui::EndChild();
+            if (ImGui::BeginTabBar("righttabs")) {
+                if (ImGui::BeginTabItem("Performance")) {
+                    ImGui::BeginChild("rightc", ImVec2(0, ImGui::GetContentRegionAvail().y), ImGuiChildFlags_None);
+                    rightPanel();
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Headset files & adb", nullptr,
+                                        showFilesTab ? ImGuiTabItemFlags_SetSelected : 0)) {
+                    ImGui::BeginChild("devc", ImVec2(0, ImGui::GetContentRegionAvail().y), ImGuiChildFlags_None);
+                    devices.draw(scale, cfg.adbPath);
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+                showFilesTab = false;
+                ImGui::EndTabBar();
+            }
             ImGui::EndTable();
         }
         ImGui::End();
+        pairingPopup();
+    }
+
+    void pairingPopup() {
+        auto reqs = server.pairing().pending();
+        if (reqs.empty()) return;
+        auto& r = reqs.front();
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.4f),
+                                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(460 * scale, 0));
+        ImGui::SetNextWindowFocus();
+        ImGui::Begin("Pair a headset", nullptr,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoMove);
+        ImGui::TextWrapped("\"%s\" (%s) wants to connect to this PC for the first time.", r.name.c_str(),
+                           r.peer.c_str());
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Check that the headset shows the same code:");
+        ImGui::PushFont(bigFont, 40.0f);
+        float w = ImGui::CalcTextSize(r.code.c_str()).x;
+        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - w) * 0.5f);
+        ImGui::TextColored(kAccent, "%s", r.code.c_str());
+        ImGui::PopFont();
+        ImGui::TextDisabled("Headset key %s", r.fingerprint.c_str());
+        ImGui::TextWrapped("Allow only if the codes match: the headset will see this PC and control its mouse and "
+                           "keyboard. It is remembered for the next connections.");
+        ImGui::Spacing();
+        float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (ImGui::Button("Allow", ImVec2(bw, 0))) server.pairing().answer(r.id, true);
+        ImGui::SameLine();
+        if (ImGui::Button("Deny", ImVec2(bw, 0))) server.pairing().answer(r.id, false);
+        if (reqs.size() > 1) ImGui::TextDisabled("%zu more requests waiting", reqs.size() - 1);
+        ImGui::End();
+    }
+
+    void pairedSection() {
+        ImGui::SeparatorText("Paired headsets");
+        auto list = server.pairing().list();
+        if (list.empty()) {
+            ImGui::TextDisabled("None yet: a new headset shows a code to confirm here");
+            return;
+        }
+        for (auto& e : list) {
+            ImGui::PushID(e.keyHex.c_str());
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%s", e.name.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", e.fingerprint.c_str());
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Forget").x -
+                            ImGui::GetStyle().FramePadding.x * 2);
+            if (ImGui::SmallButton("Forget")) server.forgetHeadset(e.keyHex);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("It will have to show its code and be allowed again (USB: allowed automatically)");
+            ImGui::PopID();
+        }
     }
 };
 
@@ -561,6 +804,8 @@ int runGui(Server& server, const std::string& cfgPath, bool startHidden) {
     gui.cfgPath = cfgPath;
     gui.cfg = server.config();
     gui.encoders = listVideoEncoders();
+    gui.hevcHw = hasHardwareEncoder(mirroar::CODEC_HEVC);
+    gui.av1Hw = hasHardwareEncoder(mirroar::CODEC_AV1);
     gui.autostart = autostartEnabled();
     gui.visible = !startHidden;
     gui.scale = scale;
@@ -611,6 +856,10 @@ int runGui(Server& server, const std::string& cfgPath, bool startHidden) {
         while (got) {
             ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) gui.quit = true;
+            if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {
+                gui.devices.dropFile(e.drop.data);
+                gui.showFilesTab = true;
+            }
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(win)) {
                 if (tray) {
                     SDL_HideWindow(win);
@@ -621,6 +870,13 @@ int runGui(Server& server, const std::string& cfgPath, bool startHidden) {
             }
             got = SDL_PollEvent(&e);
         }
+        // A headset asks to pair: bring the window up, even from the tray.
+        for (auto& r : gui.server.pairing().pending())
+            if (r.id > gui.lastPairShown) {
+                gui.lastPairShown = r.id;
+                gui.showRequested = true;
+                SDL_FlashWindow(win, SDL_FLASH_UNTIL_FOCUSED);
+            }
         if (gui.showRequested) {
             gui.showRequested = false;
             SDL_ShowWindow(win);

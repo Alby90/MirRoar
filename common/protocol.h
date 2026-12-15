@@ -1,5 +1,7 @@
 // MirRoar - shared wire protocol between the PC server and the Quest client.
 // All integers are little-endian. Every TCP message is: MsgHeader + payload.
+// Only S_HELLO, C_KEYS and S_KEYS travel in clear; everything after them is inside encrypted records
+// (see secure_channel.h).
 // A "stream" is one captured monitor; its id is the monitor index reported in S_MONITOR_LIST.
 #pragma once
 #include <stdint.h>
@@ -7,7 +9,7 @@
 
 namespace mirroar {
 
-constexpr uint32_t kProtocolVersion = 4;
+constexpr uint32_t kProtocolVersion = 5;
 constexpr uint16_t kTcpPort = 47800;        // server listens here (also used by adb reverse)
 constexpr uint16_t kDiscoveryPort = 47801;  // server broadcasts beacons here (UDP)
 constexpr char kDiscoveryMagic[8] = {'M', 'I', 'R', 'R', 'O', 'A', 'R', '1'};
@@ -17,7 +19,7 @@ enum MsgType : uint16_t {
     // server -> client
     S_HELLO = 1,          // SHello
     S_VIDEO_CONFIG = 2,   // SVideoConfig (before the first frame of a stream and on every resolution change)
-    S_VIDEO_FRAME = 3,    // SVideoFrame + Annex-B bitstream
+    S_VIDEO_FRAME = 3,    // SVideoFrame + bitstream (Annex-B for H.264/HEVC, low-overhead OBUs for AV1)
     S_CURSOR_POS = 4,     // SCursorPos
     S_CURSOR_SHAPE = 5,   // SCursorShape + width*height*4 bytes RGBA (straight alpha)
     S_AUDIO_CONFIG = 6,   // SAudioConfig
@@ -26,6 +28,9 @@ enum MsgType : uint16_t {
     S_MONITOR_LIST = 9,   // SMonitorList + count * SMonitorInfo
     S_VIDEO_STOP = 10,    // SStreamId: the stream is no longer sent
     S_OPTIONS = 11,       // headset options edited on the PC: text "key=value" lines (see options.h)
+    S_KEYS = 12,          // SKeys (clear text, handshake)
+    S_PAIR_STATUS = 13,   // SPairStatus: after C_HELLO; nothing else is sent until it says PAIR_OK
+    S_BYE = 14,           // no payload: "Disconnect" was clicked on the PC, don't reconnect by yourself
 
     // client -> server
     C_HELLO = 100,            // CHello
@@ -39,9 +44,12 @@ enum MsgType : uint16_t {
     C_SELECT_MONITORS = 108,  // CSelectMonitors
     C_STATS = 109,            // CStats (latency measured by the headset, ~2 per second per stream)
     C_OPTIONS = 110,          // current headset options, after C_HELLO and on every change (see options.h)
+    C_KEYS = 111,             // CKeys (clear text, handshake)
 };
 
-enum VideoCodec : uint32_t { CODEC_H264 = 0, CODEC_HEVC = 1 };
+enum VideoCodec : uint32_t { CODEC_H264 = 0, CODEC_HEVC = 1, CODEC_AV1 = 2 };
+inline const char* codecName(uint32_t c) { return c == CODEC_HEVC ? "HEVC" : c == CODEC_AV1 ? "AV1" : "H.264"; }
+enum PairStatus : uint32_t { PAIR_WAITING = 0, PAIR_OK = 1, PAIR_DENIED = 2 };
 enum VideoFrameFlags : uint32_t { FRAME_KEY = 1 };
 enum MouseButtonId : uint8_t { MOUSE_LEFT = 0, MOUSE_RIGHT = 1, MOUSE_MIDDLE = 2 };
 
@@ -61,8 +69,23 @@ struct DiscoveryBeacon {
 };
 
 struct SHello {
-    uint32_t version;
+    uint32_t version;  // first, so that any older or newer client can tell versions apart
     char name[64];
+    uint8_t serverKey[32];   // static X25519 public key of the PC
+    uint8_t commitment[32];  // BLAKE2b of the ephemeral key sent later in S_KEYS
+};
+
+struct CKeys {
+    uint8_t clientKey[32];     // static X25519 public key of the headset
+    uint8_t ephemeralKey[32];
+};
+
+struct SKeys {
+    uint8_t ephemeralKey[32];
+};
+
+struct SPairStatus {
+    uint32_t status;  // PairStatus
 };
 
 struct SMonitorList {
@@ -143,6 +166,7 @@ struct CHello {
     uint32_t fps;                  // 0 = server default
     char deviceName[64];
     uint32_t monitorMask;          // monitors to stream (bit = monitor index), 0 = server default
+    uint32_t codecMask;            // decodable codecs (bit = VideoCodec); H.264 is always assumed
 };
 
 struct CSelectMonitors {

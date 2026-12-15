@@ -34,6 +34,13 @@ enum OptionId {
     OPT_SCREEN_BOOST,
     OPT_SCREEN_GLIDE,
     OPT_SCREEN_MAX_DIST,
+    OPT_SCREEN_MIN_DIST,
+    OPT_SCREEN_MIN_W,
+    OPT_SCREEN_MAX_W,
+    OPT_TOOLBAR_MODE,
+    OPT_HAND_STYLE,
+    OPT_HANDS_OVER,
+    OPT_TOOLBAR_GAP,
     OPT_COUNT
 };
 
@@ -43,8 +50,9 @@ struct OptionDef {
     const char* label;
     float def, min, max, step;  // in internal units (meters, seconds)
     float shown;        // display = value * shown
-    const char* unit;   // display unit; nullptr = on/off switch
+    const char* unit;   // display unit; nullptr = on/off switch (or a choice, see below)
     int decimals;       // display decimals
+    const char* choices = nullptr;  // "A|B|C": the value is the index of the choice
 };
 
 constexpr OptionDef kOptions[OPT_COUNT] = {
@@ -71,6 +79,14 @@ constexpr OptionDef kOptions[OPT_COUNT] = {
     {"screen_boost", "Screens", "Extra push for fast gestures", 1.5f, 0.0f, 6.0f, 0.25f, 1, "x", 2},
     {"screen_glide", "Screens", "Momentum after release (0 = off)", 0.35f, 0.0f, 2.0f, 0.05f, 1, "s", 2},
     {"screen_max_dist", "Screens", "Maximum distance", 20.0f, 3.0f, 50.0f, 1.0f, 1, "m", 0},
+    {"screen_min_dist", "Screens", "Minimum distance (closest to you)", 0.5f, 0.3f, 3.0f, 0.05f, 100, "cm", 0},
+    {"screen_min_width", "Screens", "Minimum width", 0.6f, 0.2f, 3.0f, 0.05f, 100, "cm", 0},
+    {"screen_max_width", "Screens", "Maximum width", 8.0f, 1.0f, 80.0f, 0.5f, 1, "m", 1},
+    {"toolbar_mode", "Hands & toolbar", "Toolbar under the screen", 0, 0, 2, 1, 1, nullptr, 0,
+     "Auto-hide|Always shown|Hidden"},
+    {"hand_style", "Hands & toolbar", "Hands", 0, 0, 3, 1, 1, nullptr, 0, "Model|Real (passthrough)|Skeleton|Hidden"},
+    {"hands_over", "Hands & toolbar", "Hands and pointers over the screens", 1, 0, 1, 1, 1, nullptr, 0},
+    {"toolbar_gap", "Hands & toolbar", "Toolbar distance below the move handle", 0.08f, 0.0f, 0.4f, 0.01f, 100, "cm", 0},
 };
 
 inline void defaultOptions(float* v) {
@@ -124,8 +140,22 @@ inline int decodeOptions(const char* text, size_t len, float* v) {
 }
 
 // "2.25 s", "3.5 cm", "On"
+// Label of choice n of a choice option ("" if out of range).
+inline std::string optionChoice(int i, int n) {
+    const char* c = kOptions[i].choices;
+    for (int k = 0; c && *c; ++k) {
+        const char* e = strchr(c, '|');
+        size_t len = e ? (size_t)(e - c) : strlen(c);
+        if (k == n) return std::string(c, len);
+        c = e ? e + 1 : c + len;
+    }
+    return "";
+}
+inline bool isSwitch(int i) { return !kOptions[i].unit && !kOptions[i].choices; }
+
 inline std::string formatOption(int i, float x) {
     const OptionDef& d = kOptions[i];
+    if (d.choices) return optionChoice(i, (int)(x + 0.5f));
     if (!d.unit) return x >= 0.5f ? "On" : "Off";
     char buf[48];
     float shown = x * d.shown;

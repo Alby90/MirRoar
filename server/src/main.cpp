@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <cstring>
 #include <string>
+#include <vector>
 #include <thread>
 
 #include "core/config.h"
@@ -17,6 +19,7 @@
 #include "core/server.h"
 #include "gui/gui.h"
 #include "platform/platform.h"
+#include "../../common/protocol.h"
 
 static std::atomic<bool> g_stop{false};
 
@@ -27,10 +30,13 @@ static void printUsage() {
         "  --minimized        start hidden in the system tray\n"
         "  --monitor N|all    initial screen: 1, 2, ... or all\n"
         "  --list-monitors    list the monitors and exit\n"
+        "  --list-encoders    list the video encoders and exit\n"
+        "  --test-encoder C   encode a few test frames with codec C (h264, hevc, av1) and exit\n"
         "  --bitrate MBPS     video bitrate in Mbps (default 30)\n"
         "  --fps N            frames per second (default 60)\n"
         "  --max-width W      maximum stream width (default: native)\n"
         "  --encoder NAME     preferred encoder (nvidia, intel, amd, software...)\n"
+        "  --codec C          auto | h264 | hevc | av1 (auto: HEVC when the PC and headset support it)\n"
         "  --port P           TCP port (default 47800)\n"
         "  --name NAME        PC name shown in the headset\n"
         "  --no-audio         do not stream audio\n"
@@ -81,6 +87,19 @@ int main(int argc, char** argv) {
         else if (a == "--max-width") cfg.maxWidth = atoi(next().c_str()), cliOverrides = true;
         else if (a == "--max-height") cfg.maxHeight = atoi(next().c_str()), cliOverrides = true;
         else if (a == "--encoder") cfg.encoderHint = next(), cliOverrides = true;
+        else if (a == "--codec") {
+            std::string c = next();
+            std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return (char)tolower(ch); });
+            if (c == "h265") c = "hevc";
+            if (c == "avc") c = "h264";
+            if (c != "auto" && c != "h264" && c != "hevc" && c != "av1") {
+                attachConsole();
+                printf("Unknown codec '%s': use auto, h264, hevc or av1\n", c.c_str());
+                return 1;
+            }
+            cfg.codec = c;
+            cliOverrides = true;
+        }
         else if (a == "--port") cfg.port = (uint16_t)atoi(next().c_str()), cliOverrides = true;
         else if (a == "--name") cfg.name = next(), cliOverrides = true;
         else if (a == "--no-audio") cfg.audio = false, cliOverrides = true;
@@ -93,6 +112,45 @@ int main(int argc, char** argv) {
                 printf("%zu: %s %dx%d @(%d,%d)%s [%s]\n", m + 1, mons[m].name.c_str(), mons[m].width, mons[m].height,
                        mons[m].x, mons[m].y, mons[m].primary ? " primary" : "", mons[m].adapter.c_str());
             return 0;
+        } else if (a == "--list-encoders") {
+            attachConsole();
+            for (int c : {mirroar::CODEC_H264, mirroar::CODEC_HEVC, mirroar::CODEC_AV1}) {
+                printf("%s%s:\n", mirroar::codecName(c), hasHardwareEncoder(c) ? "" : " (no hardware encoder)");
+                for (auto& n : listVideoEncoders(c)) printf("  %s\n", n.c_str());
+            }
+            return 0;
+        } else if (a == "--test-encoder") {
+            attachConsole();
+            std::string c = next();
+            int codec = c == "hevc" ? mirroar::CODEC_HEVC : c == "av1" ? mirroar::CODEC_AV1 : mirroar::CODEC_H264;
+            const int w = 1280, h = 720;
+            std::vector<uint8_t> nv12((size_t)w * h * 3 / 2, 128);
+            std::atomic<int> packets{0}, keys{0};
+            std::atomic<size_t> bytes{0};
+            auto enc = createVideoEncoder();
+            if (!enc->init(w, h, 60, 10000, cfg.encoderHint, codec, [&](EncodedPacket&& p) {
+                    ++packets;
+                    bytes += p.data.size();
+                    if (p.key) {
+                        ++keys;
+                        printf("key frame: %zu bytes, starts %02x %02x %02x %02x %02x %02x\n", p.data.size(), p.data[0],
+                               p.data[1], p.data[2], p.data[3], p.data.size() > 4 ? p.data[4] : 0,
+                               p.data.size() > 5 ? p.data[5] : 0);
+                    }
+                })) {
+                printf("%s: no encoder\n", mirroar::codecName(codec));
+                return 1;
+            }
+            printf("%s on %s (%s)\n", mirroar::codecName(codec), enc->name.c_str(), enc->hardware ? "hw" : "sw");
+            for (int f = 0; f < 120; ++f) {
+                for (int y = 0; y < h; ++y) memset(&nv12[(size_t)y * w], (uint8_t)((y + f * 4) & 255), w);
+                enc->encode(nv12.data(), (int64_t)f * 16667, f == 60);
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            enc->shutdown();
+            printf("%d packets, %d key frames, %zu bytes\n", packets.load(), keys.load(), bytes.load());
+            return packets > 100 && keys >= 2 ? 0 : 1;
         } else {
             attachConsole();
             printUsage();

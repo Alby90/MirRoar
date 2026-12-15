@@ -83,6 +83,26 @@ public class MainActivity extends NativeActivity {
         return keyboardVisible;
     }
 
+    private static final String[] CAMERA_PERMISSIONS = {
+        "android.permission.CAMERA", "horizonos.permission.HEADSET_CAMERA"};
+
+    /** Called from native code: true when the passthrough cameras may be used. */
+    public boolean hasCameraPermission() {
+        for (String p : CAMERA_PERMISSIONS)
+            if (checkSelfPermission(p) != android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+        return true;
+    }
+
+    /** Called from native code: asks the user for the passthrough cameras (real hands). */
+    public void requestCameraPermission() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                requestPermissions(CAMERA_PERMISSIONS, 7);
+            }
+        });
+    }
+
     /**
      * Rasterizes a UI panel: a title line plus body lines. Returns ARGB pixels (width*height).
      * Called from native code.

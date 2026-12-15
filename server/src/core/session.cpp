@@ -9,8 +9,10 @@
 
 using namespace mirroar;
 
-Session::Session(socket_t s, const ServerConfig& cfg, const std::string& peer, StatsCollector* stats)
-    : sock_(s), cfg_(cfg), peer_(peer), stats_(stats) {
+Session::Session(socket_t s, const ServerConfig& cfg, const std::string& peer, bool local, StatsCollector* stats,
+                 PairingStore* pairing, std::function<void(Session*)> onTrusted)
+    : sock_(s), cfg_(cfg), peer_(peer), local_(local), stats_(stats), pairing_(pairing),
+      onTrusted_(std::move(onTrusted)) {
     int nd = 1;
     setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
     int sndbuf = 512 * 1024;
@@ -19,13 +21,14 @@ Session::Session(socket_t s, const ServerConfig& cfg, const std::string& peer, S
     input_ = createInputInjector();
 }
 
-Session::~Session() { stop(); }
-
-void Session::start() {
-    sender_ = std::thread(&Session::senderLoop, this);
-    receiver_ = std::thread(&Session::receiverLoop, this);
-    control_ = std::thread(&Session::controlLoop, this);
+Session::~Session() {
+    stop();
+    txCipher_.wipe();
+    rxCipher_.wipe();
 }
+
+// The control thread runs the handshake first and then starts the sender and receiver threads.
+void Session::start() { control_ = std::thread(&Session::controlLoop, this); }
 
 void Session::stop() {
     alive_ = false;
@@ -39,6 +42,31 @@ void Session::stop() {
     sock_ = kInvalidSocket;
     std::lock_guard<std::mutex> lk(inputM_);
     input_->releaseAll();
+}
+
+void Session::sayGoodbye() {
+    if (!trusted_ || !alive_) return;
+    {
+        std::lock_guard<std::mutex> lk(qm_);  // drop queued video: the goodbye goes out right away
+        for (auto it = queue_.begin(); it != queue_.end();) {
+            if (it->stream >= 0) {
+                queuedVideoBytes_ -= it->bytes.size();
+                it = queue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    enqueue(S_BYE, nullptr, 0, nullptr, 0);
+    logf("%s: told the headset not to reconnect by itself", peer_.c_str());
+    for (int i = 0; i < 50 && alive_; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(qm_);
+            if (queue_.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the last record leave the socket
 }
 
 std::string Session::clientName() {
@@ -67,10 +95,12 @@ void Session::enqueue(uint16_t type, const void* head, size_t headLen, const voi
     m.stream = videoStream;
     m.enqueuedUs = nowUs();
     MsgHeader h{(uint32_t)(headLen + dataLen), type, 0};
-    m.bytes.resize(sizeof(h) + headLen + dataLen);
-    memcpy(m.bytes.data(), &h, sizeof(h));
-    if (headLen) memcpy(m.bytes.data() + sizeof(h), head, headLen);
-    if (dataLen) memcpy(m.bytes.data() + sizeof(h) + headLen, data, dataLen);
+    // room in front for the record length and MAC: encrypted in place by the sender
+    const size_t o = CipherState::kOverhead;
+    m.bytes.resize(o + sizeof(h) + headLen + dataLen);
+    memcpy(m.bytes.data() + o, &h, sizeof(h));
+    if (headLen) memcpy(m.bytes.data() + o + sizeof(h), head, headLen);
+    if (dataLen) memcpy(m.bytes.data() + o + sizeof(h) + headLen, data, dataLen);
 
     std::lock_guard<std::mutex> lk(qm_);
     if (videoStream >= 0) {
@@ -122,21 +152,102 @@ void Session::senderLoop() {
         }
         if (m.stream >= 0) {
             uint32_t q = (uint32_t)(nowUs() - m.enqueuedUs);
-            memcpy(m.bytes.data() + sizeof(MsgHeader) + offsetof(SVideoFrame, queueUs), &q, sizeof(q));
+            memcpy(m.bytes.data() + CipherState::kOverhead + sizeof(MsgHeader) + offsetof(SVideoFrame, queueUs), &q,
+                   sizeof(q));
         }
-        size_t off = 0;
-        while (off < m.bytes.size()) {
-            int n = send(sock_, (const char*)m.bytes.data() + off, (int)(m.bytes.size() - off), 0);
-            if (n <= 0) {
-                alive_ = false;
-                break;
-            }
-            off += n;
-        }
+        txCipher_.seal(m.bytes.data(), m.bytes.size() - CipherState::kOverhead);
+        if (!sendAll(m.bytes.data(), m.bytes.size())) alive_ = false;
         if (m.stream >= 0) stats_->frameSent(m.stream, m.bytes.size());
     }
     alive_ = false;
     helloCv_.notify_all();
+}
+
+bool Session::sendAll(const void* buf, size_t len) {
+    const char* p = (const char*)buf;
+    while (len > 0) {
+        int n = send(sock_, p, (int)std::min<size_t>(len, 1 << 30), 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= n;
+    }
+    return true;
+}
+
+static void setRecvTimeout(socket_t s, int ms) {
+#ifdef _WIN32
+    DWORD t = (DWORD)ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&t, sizeof(t));
+#else
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+// Clear-text handshake (see secure_channel.h). Returns false if the peer is not a MirRoar headset of this version.
+bool Session::handshake() {
+    setRecvTimeout(sock_, 5000);
+    const KeyPair& id = pairing_->identity();
+    KeyPair eph;
+    eph.generate();
+
+    SHello sh{};
+    sh.version = kProtocolVersion;
+    strncpy(sh.name, config().name.c_str(), sizeof(sh.name) - 1);
+    memcpy(sh.serverKey, id.pub, 32);
+    commitment(sh.commitment, eph.pub);
+    MsgHeader h{(uint32_t)sizeof(sh), S_HELLO, 0};
+    if (!sendAll(&h, sizeof(h)) || !sendAll(&sh, sizeof(sh))) return false;
+
+    CKeys ck{};
+    if (!recvAll(&h, sizeof(h))) return false;
+    if (h.type != C_KEYS || h.size != sizeof(ck)) {
+        logf("%s: not a MirRoar %u headset (old app?), closing", peer_.c_str(), kProtocolVersion);
+        return false;
+    }
+    if (!recvAll(&ck, sizeof(ck))) return false;
+
+    SKeys sk{};
+    memcpy(sk.ephemeralKey, eph.pub, 32);
+    h = {(uint32_t)sizeof(sk), S_KEYS, 0};
+    if (!sendAll(&h, sizeof(h)) || !sendAll(&sk, sizeof(sk))) return false;
+
+    uint8_t ee[32], se[32], es[32];
+    crypto_x25519(ee, eph.secret, ck.ephemeralKey);
+    crypto_x25519(se, id.secret, ck.ephemeralKey);
+    crypto_x25519(es, eph.secret, ck.clientKey);
+    SessionKeys keys;
+    deriveKeys((const uint8_t*)&sh, sizeof(sh), (const uint8_t*)&ck, sizeof(ck), (const uint8_t*)&sk, sizeof(sk), ee,
+               se, es, keys);
+    crypto_wipe(ee, 32);
+    crypto_wipe(se, 32);
+    crypto_wipe(es, 32);
+    eph.wipe();
+    txCipher_.init(keys.serverToClient);
+    rxCipher_.init(keys.clientToServer);
+    pairCode_ = keys.code;
+    keys.wipe();
+    memcpy(clientKey_, ck.clientKey, 32);
+    setRecvTimeout(sock_, 0);
+    return true;
+}
+
+bool Session::recvRecord(MsgHeader& h, std::vector<uint8_t>& payload) {
+    uint8_t head[CipherState::kOverhead];
+    if (!recvAll(head, sizeof(head))) return false;
+    uint32_t len;
+    memcpy(&len, head, 4);
+    if (len < sizeof(MsgHeader) || len > (1u << 20) + sizeof(MsgHeader)) return false;
+    payload.resize(len);
+    if (!recvAll(payload.data(), len)) return false;
+    if (!rxCipher_.open(head, head + 4, payload.data(), len)) {
+        logf("%s: message failed authentication, closing", peer_.c_str());
+        return false;
+    }
+    memcpy(&h, payload.data(), sizeof(h));
+    if (h.size != len - sizeof(MsgHeader)) return false;
+    payload.erase(payload.begin(), payload.begin() + sizeof(MsgHeader));
+    return true;
 }
 
 bool Session::recvAll(void* buf, size_t len) {
@@ -154,10 +265,7 @@ void Session::receiverLoop() {
     std::vector<uint8_t> payload;
     while (alive_) {
         MsgHeader h;
-        if (!recvAll(&h, sizeof(h))) break;
-        if (h.size > (1u << 20)) break;
-        payload.resize(h.size);
-        if (h.size && !recvAll(payload.data(), h.size)) break;
+        if (!recvRecord(h, payload)) break;
         const uint8_t* p = payload.data();
         if (h.type == C_HELLO) {
             if (h.size >= sizeof(CHello)) {
@@ -169,6 +277,8 @@ void Session::receiverLoop() {
             }
             continue;
         }
+        // Nothing from a headset the user has not allowed reaches the PC (input, options, ...).
+        if (!trusted_ && h.type != C_PING) continue;
         if (h.type == C_PING) {
             if (h.size >= sizeof(SPing)) {
                 SPong pong{((const SPing*)p)->clientTimeUs, (uint64_t)nowUs()};
@@ -282,30 +392,67 @@ void Session::sendMonitorList() {
 // Starts/stops one StreamWorker per selected monitor and runs audio.
 void Session::controlLoop() {
     platformThreadInit();
+    auto fail = [&] {
+        alive_ = false;
+        qcv_.notify_all();
+        platformThreadExit();
+    };
+    if (!handshake()) {
+        fail();
+        return;
+    }
+    sender_ = std::thread(&Session::senderLoop, this);
+    receiver_ = std::thread(&Session::receiverLoop, this);
     ServerConfig cfg = config();
-    SHello sh{};
-    sh.version = kProtocolVersion;
-    strncpy(sh.name, cfg.name.c_str(), sizeof(sh.name) - 1);
-    enqueue(S_HELLO, &sh, sizeof(sh), nullptr, 0);
 
     {
         std::unique_lock<std::mutex> lk(helloM_);
         if (!helloCv_.wait_for(lk, std::chrono::seconds(5), [&] { return gotHello_ || !alive_; }) || !gotHello_) {
             logf("%s: no handshake from the headset, closing", peer_.c_str());
-            alive_ = false;
-            qcv_.notify_all();
-            platformThreadExit();
+            fail();
             return;
         }
     }
     if (hello_.version != kProtocolVersion) {
         logf("%s: app version differs from the server (app %u, server %u): update both", peer_.c_str(),
              hello_.version, kProtocolVersion);
-        alive_ = false;
-        qcv_.notify_all();
-        platformThreadExit();
+        fail();
         return;
     }
+
+    // Pairing: a headset the user has approved before (or one on the USB cable) goes straight in;
+    // otherwise the GUI asks the user to compare the code shown on both sides.
+    if (!local_ && !pairing_->isPaired(clientKey_)) {
+        if (pairing_->recentlyDenied(clientKey_) || pairing_->pendingFor(clientKey_)) {
+            SPairStatus no{PAIR_DENIED};
+            enqueue(S_PAIR_STATUS, &no, sizeof(no), nullptr, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            fail();
+            return;
+        }
+        SPairStatus ps{PAIR_WAITING};
+        enqueue(S_PAIR_STATUS, &ps, sizeof(ps), nullptr, 0);
+        logf("%s (%s) asks to pair, code %s: answer in the MirRoar window (or connect the headset by USB once)", hello_.deviceName, peer_.c_str(),
+             formatCode(pairCode_).c_str());
+        uint64_t id = pairing_->request(clientKey_, hello_.deviceName, peer_, pairCode_);
+        int ans = pairing_->waitAnswer(id, 120000, alive_);
+        if (ans != 1) {
+            if (alive_) {
+                ps.status = PAIR_DENIED;
+                enqueue(S_PAIR_STATUS, &ps, sizeof(ps), nullptr, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));  // let it go out
+            }
+            logf("%s: pairing %s", peer_.c_str(), ans == 0 ? "refused" : "not answered");
+            fail();
+            return;
+        }
+        logf("Paired with %s", hello_.deviceName);
+    }
+    pairing_->add(clientKey_, hello_.deviceName);
+    trusted_ = true;
+    SPairStatus ok{PAIR_OK};
+    enqueue(S_PAIR_STATUS, &ok, sizeof(ok), nullptr, 0);
+    if (onTrusted_) onTrusted_(this);
     logf("Headset connected: %s (%s)", hello_.deviceName, peer_.c_str());
 
     sendMonitorList();
@@ -390,6 +537,19 @@ void Session::controlLoop() {
     platformThreadExit();
 }
 
+// Codecs to try, best first: what the user asked for, if the headset can decode it, then H.264.
+std::vector<int> Session::codecOrder(const std::string& pref) {
+    uint32_t can = hello_.codecMask | (1u << CODEC_H264);
+    std::vector<int> order;
+    auto add = [&](int c) {
+        if ((can & (1u << c)) && std::find(order.begin(), order.end(), c) == order.end()) order.push_back(c);
+    };
+    if (pref == "av1") add(CODEC_AV1);
+    if (pref == "hevc" || pref == "auto") add(CODEC_HEVC);
+    add(CODEC_H264);
+    return order;
+}
+
 // Capture + encode loop for one monitor.
 void Session::streamLoop(StreamWorker* w) {
     platformThreadInit();
@@ -421,7 +581,7 @@ void Session::streamLoop(StreamWorker* w) {
         }
         logf("Screen %d: %dx%d on %s -> stream %dx%d", sid + 1, cap->monWidth, cap->monHeight,
              cap->adapterName.c_str(), cap->outWidth, cap->outHeight);
-        bool ok = enc->init(cap->outWidth, cap->outHeight, fps, bitrate, cfg.encoderHint, [&, sid](EncodedPacket&& pkt) {
+        auto onPacket = [&, sid](EncodedPacket&& pkt) {
             SVideoFrame vf{};
             vf.stream = (uint32_t)sid;
             vf.flags = pkt.key ? (uint32_t)FRAME_KEY : 0u;
@@ -437,13 +597,18 @@ void Session::streamLoop(StreamWorker* w) {
                 }
             }
             enqueue(S_VIDEO_FRAME, &vf, sizeof(vf), pkt.data.data(), pkt.data.size(), sid, pkt.key);
-        });
+        };
+        bool ok = false;
+        for (int c : codecOrder(cfg.codec)) {
+            if ((ok = enc->init(cap->outWidth, cap->outHeight, fps, bitrate, cfg.encoderHint, c, onPacket))) break;
+        }
         if (!ok) {
             for (int i = 0; i < 20 && alive_ && w->run; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
         }
-        stats_->streamStarted(sid, cap->outWidth, cap->outHeight, enc->name, enc->hardware);
-        SVideoConfig vc{(uint32_t)sid,           CODEC_H264,
+        stats_->streamStarted(sid, cap->outWidth, cap->outHeight, enc->name + " (" + codecName(enc->codec) + ")",
+                              enc->hardware);
+        SVideoConfig vc{(uint32_t)sid,           (uint32_t)enc->codec,
                         (uint32_t)cap->outWidth, (uint32_t)cap->outHeight,
                         (uint32_t)fps,           (uint32_t)cap->monWidth,
                         (uint32_t)cap->monHeight};

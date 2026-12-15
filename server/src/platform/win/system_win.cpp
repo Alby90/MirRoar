@@ -1,10 +1,25 @@
 // MirRoar server (Windows) - system services: clock, init, network interfaces, processes, autostart.
 #include "winutil.h"
 
+#include <bcrypt.h>
 #include <iphlpapi.h>
 #include <mfapi.h>
 #include <shlobj.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+
+#include <algorithm>
+#include <thread>
 #include <timeapi.h>
+
+namespace mirroar {
+void randomBytes(uint8_t* out, size_t n) {
+    if (BCryptGenRandom(nullptr, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        logf("BCryptGenRandom failed");
+        abort();
+    }
+}
+}  // namespace mirroar
 
 int64_t nowUs() {
     static LARGE_INTEGER freq = [] {
@@ -136,6 +151,150 @@ std::string runProcess(const std::string& cmdline) {
     if (wr) CloseHandle(wr);
     CloseHandle(rd);
     return out;
+}
+
+int runProcessStream(const std::string& cmdline, const std::function<void(const std::string&)>& onOutput,
+                     const std::atomic<bool>& cancel) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<uint8_t> attrBuf(attrSize);
+    auto* attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+    HANDLE inherit[1] = {wr};
+    bool attrsOk = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit),
+                                             nullptr, nullptr);
+    STARTUPINFOEXW six{};
+    six.StartupInfo.cb = sizeof(six);
+    six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    six.StartupInfo.hStdOutput = wr;
+    six.StartupInfo.hStdError = wr;
+    six.lpAttributeList = attrsOk ? attrs : nullptr;
+    PROCESS_INFORMATION pi{};
+    std::wstring cl = utf8ToWide(cmdline);
+    DWORD flags = CREATE_NO_WINDOW | (attrsOk ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    BOOL created = CreateProcessW(nullptr, &cl[0], nullptr, nullptr, TRUE, flags, nullptr, nullptr,
+                                  (STARTUPINFOW*)&six, &pi);
+    if (attrsOk) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(wr);
+    if (!created) {
+        CloseHandle(rd);
+        return -1;
+    }
+    int code = -1;
+    bool cancelled = false;
+    char tmp[4096];
+    for (;;) {
+        DWORD avail = 0;
+        bool pipeOk = PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr);
+        if (pipeOk && avail) {
+            DWORD n = 0;
+            if (ReadFile(rd, tmp, std::min<DWORD>(avail, sizeof(tmp)), &n, nullptr) && n) onOutput(std::string(tmp, n));
+            continue;
+        }
+        if (cancel) {
+            TerminateProcess(pi.hProcess, 1);
+            cancelled = true;
+            break;
+        }
+        // the pipe breaks when the process (and anything that inherited it) is gone
+        if (!pipeOk) break;
+        if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+            // drain what is left
+            while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+                DWORD n = 0;
+                if (!ReadFile(rd, tmp, std::min<DWORD>(avail, sizeof(tmp)), &n, nullptr) || !n) break;
+                onOutput(std::string(tmp, n));
+            }
+            break;
+        }
+    }
+    WaitForSingleObject(pi.hProcess, 5000);
+    DWORD ec = 0;
+    if (!cancelled && GetExitCodeProcess(pi.hProcess, &ec)) code = (int)ec;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rd);
+    return code;
+}
+
+// Shell dialogs want a single-threaded apartment: run them on a thread of their own.
+template <typename F>
+static void onStaThread(F f) {
+    std::thread t([&] {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        f();
+        if (SUCCEEDED(hr)) CoUninitialize();
+    });
+    t.join();
+}
+
+std::vector<std::string> pickFiles(const std::string& title) {
+    std::vector<std::string> res;
+    onStaThread([&] {
+        ComPtr<IFileOpenDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dlg.put()))))
+            return;
+        FILEOPENDIALOGOPTIONS o = 0;
+        dlg->GetOptions(&o);
+        dlg->SetOptions(o | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        dlg->SetTitle(utf8ToWide(title).c_str());
+        if (FAILED(dlg->Show(nullptr))) return;
+        ComPtr<IShellItemArray> items;
+        if (FAILED(dlg->GetResults(items.put()))) return;
+        DWORD n = 0;
+        items->GetCount(&n);
+        for (DWORD i = 0; i < n; ++i) {
+            ComPtr<IShellItem> it;
+            PWSTR path = nullptr;
+            if (SUCCEEDED(items->GetItemAt(i, it.put())) && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                res.push_back(wideToUtf8(path));
+                CoTaskMemFree(path);
+            }
+        }
+    });
+    return res;
+}
+
+std::string pickFolder(const std::string& title, const std::string& start) {
+    std::string res;
+    onStaThread([&] {
+        ComPtr<IFileOpenDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dlg.put()))))
+            return;
+        FILEOPENDIALOGOPTIONS o = 0;
+        dlg->GetOptions(&o);
+        dlg->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        dlg->SetTitle(utf8ToWide(title).c_str());
+        if (!start.empty()) {
+            ComPtr<IShellItem> folder;
+            if (SUCCEEDED(SHCreateItemFromParsingName(utf8ToWide(start).c_str(), nullptr, IID_PPV_ARGS(folder.put()))))
+                dlg->SetFolder(folder.get());
+        }
+        if (FAILED(dlg->Show(nullptr))) return;
+        ComPtr<IShellItem> it;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(dlg->GetResult(it.put())) && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            res = wideToUtf8(path);
+            CoTaskMemFree(path);
+        }
+    });
+    return res;
+}
+
+std::string downloadsFolder() {
+    PWSTR p = nullptr;
+    std::string res;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p))) res = wideToUtf8(p);
+    if (p) CoTaskMemFree(p);
+    return res;
+}
+
+void openInFileManager(const std::string& path) {
+    ShellExecuteW(nullptr, L"open", utf8ToWide(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 std::string findAdb(const std::string& configured) {
